@@ -1,0 +1,12 @@
+{
+  "name": "apm-p-f91104af",
+  "owner": {
+    "name": "APM"
+  },
+  "plugins": [
+    {
+      "name": "gleam",
+      "source": "./gleam"
+    }
+  ]
+}
