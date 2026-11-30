@@ -34,7 +34,7 @@ import floodgate/oauth_state
 /// CSRF state TTL in seconds (3 minutes) — matching `levee_oauth`'s default.
 pub const state_ttl_seconds = 180
 
-pub type OAuthError {
+pub type OauthError {
   /// A required GitHub OAuth config value is unset. Carries the env var name
   /// so the caller can report it, matching `levee_oauth/error.ConfigMissing`.
   ConfigMissing(variable: String)
@@ -61,7 +61,7 @@ pub type GitHubConfig {
 /// other route.
 pub fn build_config(
   config: GitHubConfig,
-) -> Result(vestibule_config.ClientConfig, OAuthError) {
+) -> Result(vestibule_config.ClientConfig, OauthError) {
   use <- guard_not_empty(config.client_id, "FLOODGATE_GITHUB_CLIENT_ID")
   use <- guard_not_empty(config.client_secret, "FLOODGATE_GITHUB_CLIENT_SECRET")
   use <- guard_not_empty(config.redirect_uri, "FLOODGATE_GITHUB_REDIRECT_URI")
@@ -75,8 +75,8 @@ pub fn build_config(
 fn guard_not_empty(
   value: String,
   name: String,
-  next: fn() -> Result(vestibule_config.ClientConfig, OAuthError),
-) -> Result(vestibule_config.ClientConfig, OAuthError) {
+  next: fn() -> Result(vestibule_config.ClientConfig, OauthError),
+) -> Result(vestibule_config.ClientConfig, OauthError) {
   case value {
     "" -> Error(ConfigMissing(variable: name))
     _ -> next()
@@ -88,9 +88,9 @@ fn guard_not_empty(
 /// the browser to.
 pub fn begin_auth(
   config: GitHubConfig,
-  state_actor: Subject(oauth_state.Msg),
+  state_actor: Subject(oauth_state.Message),
   now: Int,
-) -> Result(String, OAuthError) {
+) -> Result(String, OauthError) {
   use oauth_config <- result.try(build_config(config))
   case
     vestibule.create_authorization_request(
@@ -122,11 +122,11 @@ pub fn begin_auth(
 /// CSRF entry before vestibule ever sees it.
 pub fn complete_auth(
   config: GitHubConfig,
-  state_actor: Subject(oauth_state.Msg),
+  state_actor: Subject(oauth_state.Message),
   callback_params: Dict(String, String),
   state: String,
   now: Int,
-) -> Result(Auth, OAuthError) {
+) -> Result(Auth, OauthError) {
   use oauth_config <- result.try(build_config(config))
   use code_verifier <- result.try(
     oauth_state.validate_and_consume(state_actor, state, now)

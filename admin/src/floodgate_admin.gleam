@@ -7,10 +7,10 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/uri.{type Uri}
 import lustre
-import lustre/attribute.{class}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{div, h1, nav, p, text}
+import lustre/element/html
 import lustre/event
 import modem
 
@@ -36,14 +36,14 @@ fn clear_token() -> Nil
 fn set_document_title(title: String) -> Nil
 
 import floodgate_admin/api
-import floodgate_admin/pages/dashboard
-import floodgate_admin/pages/document_detail
-import floodgate_admin/pages/document_list
-import floodgate_admin/pages/login
-import floodgate_admin/pages/register
-import floodgate_admin/pages/tenant_detail
-import floodgate_admin/pages/tenant_new
-import floodgate_admin/pages/tenants
+import floodgate_admin/page/dashboard
+import floodgate_admin/page/document_detail
+import floodgate_admin/page/document_list
+import floodgate_admin/page/login
+import floodgate_admin/page/register
+import floodgate_admin/page/tenant
+import floodgate_admin/page/tenant_detail
+import floodgate_admin/page/tenant_new
 import floodgate_admin/router.{type Route}
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -55,11 +55,11 @@ pub type Model {
     route: Route,
     user: Option(User),
     session_token: Option(String),
-    password_auth: Bool,
+    password_authentication: Bool,
     login: login.Model,
     register: register.Model,
     dashboard: dashboard.Model,
-    tenants: tenants.Model,
+    tenants: tenant.Model,
     tenant_new: tenant_new.Model,
     tenant_detail: tenant_detail.Model,
     document_list: document_list.Model,
@@ -75,11 +75,11 @@ pub type User {
   User(id: String, email: String, display_name: String)
 }
 
-fn init(_flags) -> #(Model, Effect(Msg)) {
+fn init(_flags: Nil) -> #(Model, Effect(Message)) {
   // Restore a bearer token when present. Floodgate also uses an HttpOnly
   // session cookie, so without a token we probe `/api/auth/me` without an
   // Authorization header and let the browser send that cookie.
-  let #(session_token, auth_effect) = case get_query_param("token") {
+  let #(session_token, authentication_effect) = case get_query_param("token") {
     Some(token) -> {
       save_token(token)
       #(Some(token), api.get_me(token, MeResponse))
@@ -103,7 +103,7 @@ fn init(_flags) -> #(Model, Effect(Msg)) {
   }
   let initial_route = case session_token, is_protected_route(requested_route) {
     None, True -> router.Login
-    _, _ -> requested_route
+    Some(_), True | Some(_), False | None, False -> requested_route
   }
 
   let model =
@@ -111,11 +111,11 @@ fn init(_flags) -> #(Model, Effect(Msg)) {
       route: initial_route,
       user: None,
       session_token: session_token,
-      password_auth: True,
+      password_authentication: True,
       login: login.init(),
       register: register.init(),
       dashboard: dashboard.init(),
-      tenants: tenants.init(),
+      tenants: tenant.init(),
       tenant_new: tenant_new.init(),
       tenant_detail: tenant_detail.init(""),
       document_list: document_list.init(""),
@@ -128,8 +128,8 @@ fn init(_flags) -> #(Model, Effect(Msg)) {
     model,
     effect.batch([
       modem.init(on_url_change),
-      auth_effect,
-      api.get_auth_config(AuthConfigResponse),
+      authentication_effect,
+      api.get_authentication_configuration(AuthenticationConfigResponse),
       title_effect(initial_route),
     ]),
   )
@@ -139,28 +139,31 @@ fn init(_flags) -> #(Model, Effect(Msg)) {
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   OnRouteChange(Route)
-  LoginMsg(login.Msg)
-  RegisterMsg(register.Msg)
-  DashboardMsg(dashboard.Msg)
-  TenantsMsg(tenants.Msg)
-  TenantNewMsg(tenant_new.Msg)
-  TenantDetailMsg(tenant_detail.Msg)
-  DocumentListMsg(document_list.Msg)
-  DocumentDetailMsg(document_detail.Msg)
+  LoginMessage(login.Message)
+  RegisterMessage(register.Message)
+  DashboardMessage(dashboard.Message)
+  TenantsMessage(tenant.Message)
+  TenantNewMessage(tenant_new.Message)
+  TenantDetailMessage(tenant_detail.Message)
+  DocumentListMessage(document_list.Message)
+  DocumentDetailMessage(document_detail.Message)
   // Auth API responses
-  LoginResponse(Result(api.AuthResponse, api.ApiError))
-  RegisterResponse(Result(api.AuthResponse, api.ApiError))
+  LoginResponse(Result(api.AuthenticationResponse, api.ApiError))
+  RegisterResponse(Result(api.AuthenticationResponse, api.ApiError))
   MeResponse(Result(api.User, api.ApiError))
-  AuthConfigResponse(Result(api.AuthConfig, api.ApiError))
+  AuthenticationConfigResponse(Result(api.AuthenticationConfig, api.ApiError))
   LogoutResponse(Result(api.LogoutResponse, api.ApiError))
   // Tenant API responses
   TenantsResponse(Result(api.TenantList, api.ApiError))
   DashboardTenantsResponse(Result(api.TenantList, api.ApiError))
   CreateTenantResponse(Result(api.TenantWithSecrets, api.ApiError))
   GetTenantResponse(Result(api.TenantWithSecrets, api.ApiError))
-  RegenerateSecretResponse(Int, Result(api.RegenerateResponse, api.ApiError))
+  RegenerateSecretResponse(
+    api.SecretSlot,
+    Result(api.RegenerateResponse, api.ApiError),
+  )
   DeleteTenantResponse(Result(api.DeleteResponse, api.ApiError))
   // Tenant document count (for tenant detail page)
   TenantDocumentCountResponse(Result(api.DocumentListResponse, api.ApiError))
@@ -169,7 +172,7 @@ pub type Msg {
   DocumentDetailResponse(Result(api.DocumentDetailResponse, api.ApiError))
   DocumentDeltasResponse(Result(api.DeltaListResponse, api.ApiError))
   DocumentSummariesResponse(Result(api.SummaryListResponse, api.ApiError))
-  DocumentRefsResponse(Result(api.RefListResponse, api.ApiError))
+  DocumentReferencesResponse(Result(api.ReferenceListResponse, api.ApiError))
   GitBlobResponse(Result(api.GitBlobResponse, api.ApiError))
   GitTreeResponse(Result(api.GitTreeResponse, api.ApiError))
   GitCommitResponse(Result(api.GitCommitResponse, api.ApiError))
@@ -177,7 +180,7 @@ pub type Msg {
   Logout
 }
 
-fn on_url_change(uri: Uri) -> Msg {
+fn on_url_change(uri: Uri) -> Message {
   OnRouteChange(router.parse(uri))
 }
 
@@ -199,7 +202,7 @@ fn is_protected_route(route: Route) -> Bool {
 
 /// Data to fetch when a protected route becomes active. Shared by URL changes
 /// and post-authentication navigation so both paths load identically.
-fn load_for_route(route: Route, token: String) -> Effect(Msg) {
+fn load_for_route(route: Route, token: String) -> Effect(Message) {
   case route {
     router.Dashboard -> api.list_tenants(token, DashboardTenantsResponse)
     router.Tenants -> api.list_tenants(token, TenantsResponse)
@@ -208,30 +211,40 @@ fn load_for_route(route: Route, token: String) -> Effect(Msg) {
         api.get_tenant(token, id, GetTenantResponse),
         api.list_documents(token, id, TenantDocumentCountResponse),
       ])
-    router.DocumentList(tid) ->
-      api.list_documents(token, tid, DocumentListResponse)
-    router.DocumentDetail(tid, did) ->
+    router.DocumentList(tenant_id) ->
+      api.list_documents(token, tenant_id, DocumentListResponse)
+    router.DocumentDetail(tenant_id, document_id) ->
       effect.batch([
-        api.get_document(token, tid, did, DocumentDetailResponse),
+        api.get_document(token, tenant_id, document_id, DocumentDetailResponse),
         api.get_document_deltas(
           token,
-          tid,
-          did,
+          tenant_id,
+          document_id,
           -1,
           document_detail.page_size,
           DocumentDeltasResponse,
         ),
-        api.get_document_summaries(token, tid, did, DocumentSummariesResponse),
-        api.get_document_refs(token, tid, DocumentRefsResponse),
+        api.get_document_summaries(
+          token,
+          tenant_id,
+          document_id,
+          DocumentSummariesResponse,
+        ),
+        api.get_document_references(
+          token,
+          tenant_id,
+          DocumentReferencesResponse,
+        ),
       ])
-    _ -> effect.none()
+    router.Login | router.Register | router.TenantNew | router.NotFound ->
+      effect.none()
   }
 }
 
 /// Reset the page sub-model a route owns to its initial state on entry.
 fn reset_page_for_route(model: Model, route: Route) -> Model {
   case route {
-    router.Tenants -> Model(..model, route:, tenants: tenants.init())
+    router.Tenants -> Model(..model, route:, tenants: tenant.init())
     router.TenantNew -> Model(..model, route:, tenant_new: tenant_new.init())
     router.TenantDetail(id) ->
       Model(..model, route:, tenant_detail: tenant_detail.init(id))
@@ -241,11 +254,15 @@ fn reset_page_for_route(model: Model, route: Route) -> Model {
         route:,
         dashboard: dashboard.start_loading(dashboard.init()),
       )
-    router.DocumentList(tid) ->
-      Model(..model, route:, document_list: document_list.init(tid))
-    router.DocumentDetail(tid, did) ->
-      Model(..model, route:, document_detail: document_detail.init(tid, did))
-    _ -> Model(..model, route:)
+    router.DocumentList(tenant_id) ->
+      Model(..model, route:, document_list: document_list.init(tenant_id))
+    router.DocumentDetail(tenant_id, document_id) ->
+      Model(
+        ..model,
+        route:,
+        document_detail: document_detail.init(tenant_id, document_id),
+      )
+    router.Login | router.Register | router.NotFound -> Model(..model, route:)
   }
 }
 
@@ -260,23 +277,30 @@ fn page_title(route: Route) -> String {
     router.TenantNew -> "New tenant · Floodgate Admin"
     router.TenantDetail(id) -> "Tenant " <> id <> " · Floodgate Admin"
     router.DocumentList(_) -> "Documents · Floodgate Admin"
-    router.DocumentDetail(_, did) -> "Document " <> did <> " · Floodgate Admin"
+    router.DocumentDetail(_, document_id) ->
+      "Document " <> document_id <> " · Floodgate Admin"
     router.NotFound -> "Not found · Floodgate Admin"
   }
 }
 
-fn title_effect(route: Route) -> Effect(Msg) {
+fn title_effect(route: Route) -> Effect(Message) {
   effect.from(fn(_dispatch) { set_document_title(page_title(route)) })
 }
 
 /// End the session locally and return to sign-in. Clears the bearer token,
 /// records the current route so re-authentication can come back to it, and
 /// shows a session-expired message instead of a Retry that would 401 again.
-fn expire_session(model: Model) -> #(Model, Effect(Msg)) {
+fn expire_session(model: Model) -> #(Model, Effect(Message)) {
   clear_token()
   let return_to = case model.route {
     router.Login | router.Register -> model.return_to
-    other -> Some(other)
+    router.Dashboard
+    | router.Tenants
+    | router.TenantNew
+    | router.TenantDetail(_)
+    | router.DocumentList(_)
+    | router.DocumentDetail(_, _)
+    | router.NotFound -> Some(model.route)
   }
   let login_model =
     login.set_error(
@@ -304,8 +328,8 @@ fn expire_session(model: Model) -> #(Model, Effect(Msg)) {
 fn handle_error(
   model: Model,
   error: api.ApiError,
-  recover: fn() -> #(Model, Effect(Msg)),
-) -> #(Model, Effect(Msg)) {
+  recover: fn() -> #(Model, Effect(Message)),
+) -> #(Model, Effect(Message)) {
   case api.is_session_expired(error) {
     True -> expire_session(model)
     False -> recover()
@@ -318,7 +342,7 @@ fn enter_session(
   model: Model,
   user: User,
   token: String,
-) -> #(Model, Effect(Msg)) {
+) -> #(Model, Effect(Message)) {
   let target = option.unwrap(model.return_to, router.Dashboard)
   let base =
     Model(
@@ -344,19 +368,27 @@ fn enter_session(
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     OnRouteChange(route) -> {
       // Redirect to login if not authenticated and trying to access protected route
-      let route = case model.session_token, model.password_auth, route {
-        _, False, router.Register -> router.Login
-        None, _, router.Dashboard -> router.Login
-        None, _, router.Tenants -> router.Login
-        None, _, router.TenantNew -> router.Login
-        None, _, router.TenantDetail(_) -> router.Login
-        None, _, router.DocumentList(_) -> router.Login
-        None, _, router.DocumentDetail(_, _) -> router.Login
-        _, _, r -> r
+      let route = case route {
+        router.Register ->
+          case model.password_authentication {
+            True -> route
+            False -> router.Login
+          }
+        router.Login | router.NotFound -> route
+        router.Dashboard
+        | router.Tenants
+        | router.TenantNew
+        | router.TenantDetail(_)
+        | router.DocumentList(_)
+        | router.DocumentDetail(_, _) ->
+          case model.session_token {
+            Some(_) -> route
+            None -> router.Login
+          }
       }
       let route_changed = route != model.route
       let title = title_effect(route)
@@ -376,7 +408,7 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     DismissFlash -> #(Model(..model, flash_message: None), effect.none())
 
-    LoginMsg(login.GitHubLogin) -> {
+    LoginMessage(login.GithubLogin) -> {
       // Redirect to GitHub OAuth — full page navigation. Show progress first so
       // the click is acknowledged before the browser leaves the page.
       let login_model = login.start_github_redirect(model.login)
@@ -386,9 +418,10 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       )
     }
 
-    LoginMsg(login_msg) -> {
-      let #(login_model, login_effect) = login.update(model.login, login_msg)
-      let effect = effect.map(login_effect, LoginMsg)
+    LoginMessage(login_message) -> {
+      let #(login_model, login_effect) =
+        login.update(model.login, login_message)
+      let effect = effect.map(login_effect, LoginMessage)
 
       // Check if there's a pending submission
       case login.get_pending_submit(login_model) {
@@ -402,10 +435,10 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       }
     }
 
-    RegisterMsg(register_msg) -> {
+    RegisterMessage(register_message) -> {
       let #(register_model, register_effect) =
-        register.update(model.register, register_msg)
-      let effect = effect.map(register_effect, RegisterMsg)
+        register.update(model.register, register_message)
+      let effect = effect.map(register_effect, RegisterMessage)
 
       // Check if there's a pending submission
       case register.get_pending_submit(register_model) {
@@ -425,20 +458,20 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       }
     }
 
-    DashboardMsg(dashboard_msg) -> {
+    DashboardMessage(dashboard_message) -> {
       let #(dashboard_model, dashboard_effect) =
-        dashboard.update(model.dashboard, dashboard_msg)
-      let effect = effect.map(dashboard_effect, DashboardMsg)
+        dashboard.update(model.dashboard, dashboard_message)
+      let effect = effect.map(dashboard_effect, DashboardMessage)
       #(Model(..model, dashboard: dashboard_model), effect)
     }
 
-    TenantsMsg(tenants_msg) -> {
+    TenantsMessage(tenants_message) -> {
       let #(tenants_model, tenants_effect) =
-        tenants.update(model.tenants, tenants_msg)
-      let mapped_effect = effect.map(tenants_effect, TenantsMsg)
+        tenant.update(model.tenants, tenants_message)
+      let mapped_effect = effect.map(tenants_effect, TenantsMessage)
 
-      case tenants_msg {
-        tenants.Retry ->
+      case tenants_message {
+        tenant.Retry ->
           case model.session_token {
             Some(token) -> #(
               Model(..model, tenants: tenants_model),
@@ -446,14 +479,21 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
             )
             None -> #(Model(..model, tenants: tenants_model), mapped_effect)
           }
-        _ -> #(Model(..model, tenants: tenants_model), mapped_effect)
+        tenant.LoadTenants
+        | tenant.TenantsLoaded(_)
+        | tenant.LoadError(_)
+        | tenant.UpdateSearch(_)
+        | tenant.UpdateSort(_) -> #(
+          Model(..model, tenants: tenants_model),
+          mapped_effect,
+        )
       }
     }
 
-    TenantNewMsg(tenant_new_msg) -> {
+    TenantNewMessage(tenant_new_message) -> {
       let #(tenant_new_model, tenant_new_effect) =
-        tenant_new.update(model.tenant_new, tenant_new_msg)
-      let mapped_effect = effect.map(tenant_new_effect, TenantNewMsg)
+        tenant_new.update(model.tenant_new, tenant_new_message)
+      let mapped_effect = effect.map(tenant_new_effect, TenantNewMessage)
 
       case
         tenant_new.get_pending_submit(tenant_new_model),
@@ -464,14 +504,17 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
           let api_effect = api.create_tenant(token, name, CreateTenantResponse)
           #(Model(..model, tenant_new: tenant_new_model), api_effect)
         }
-        _, _ -> #(Model(..model, tenant_new: tenant_new_model), mapped_effect)
+        None, None | None, Some(_) | Some(_), None -> #(
+          Model(..model, tenant_new: tenant_new_model),
+          mapped_effect,
+        )
       }
     }
 
-    TenantDetailMsg(detail_msg) -> {
+    TenantDetailMessage(detail_message) -> {
       let #(detail_model, detail_effect) =
-        tenant_detail.update(model.tenant_detail, detail_msg)
-      let mapped_effect = effect.map(detail_effect, TenantDetailMsg)
+        tenant_detail.update(model.tenant_detail, detail_message)
+      let mapped_effect = effect.map(detail_effect, TenantDetailMessage)
 
       case
         tenant_detail.get_pending_regenerate(detail_model),
@@ -489,7 +532,7 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
             )
           #(Model(..model, tenant_detail: detail_model), api_effect)
         }
-        _, _ -> {
+        None, None | None, Some(_) | Some(_), None -> {
           case
             tenant_detail.get_pending_delete(detail_model),
             model.session_token
@@ -505,7 +548,7 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
                 )
               #(Model(..model, tenant_detail: detail_model), api_effect)
             }
-            _, _ -> #(
+            False, None | False, Some(_) | True, None -> #(
               Model(..model, tenant_detail: detail_model),
               mapped_effect,
             )
@@ -549,7 +592,8 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       let message = case error {
         api.ServerError(409, _) ->
           "An account with that email already exists. Sign in instead."
-        _ -> api.error_message(error)
+        api.ServerError(_, _) | api.DecodeError(_) | api.NetworkError(_) ->
+          api.error_message(error)
       }
       let register_model = register.set_error(model.register, message)
       #(Model(..model, register: register_model), effect.none())
@@ -575,23 +619,38 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       }
     }
 
-    AuthConfigResponse(Ok(config)) -> {
-      let route = case config.password_auth, model.route {
-        False, router.Register -> router.Login
-        _, route -> route
+    AuthenticationConfigResponse(Ok(configuration)) -> {
+      let route = case model.route {
+        router.Register ->
+          case configuration.password_authentication {
+            True -> router.Register
+            False -> router.Login
+          }
+        router.Login
+        | router.Dashboard
+        | router.Tenants
+        | router.TenantNew
+        | router.TenantDetail(_)
+        | router.DocumentList(_)
+        | router.DocumentDetail(_, _)
+        | router.NotFound -> model.route
       }
       let nav_effect = case route != model.route {
         True -> modem.push("/admin/login", None, None)
         False -> effect.none()
       }
       #(
-        Model(..model, password_auth: config.password_auth, route: route),
+        Model(
+          ..model,
+          password_authentication: configuration.password_authentication,
+          route: route,
+        ),
         nav_effect,
       )
     }
 
     // Keep password auth enabled if this optional capability probe fails.
-    AuthConfigResponse(Error(_)) -> #(model, effect.none())
+    AuthenticationConfigResponse(Error(_)) -> #(model, effect.none())
 
     LogoutResponse(_) -> {
       clear_token()
@@ -608,20 +667,20 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     TenantsResponse(Ok(tenant_list)) -> {
       let tenant_models =
-        list.map(tenant_list.tenants, fn(t) {
-          tenants.Tenant(id: t.id, name: t.name)
+        list.map(tenant_list.tenants, fn(tenant) {
+          tenant.Tenant(id: tenant.id, name: tenant.name)
         })
       let tenants_model =
-        tenants.update(model.tenants, tenants.TenantsLoaded(tenant_models)).0
+        tenant.update(model.tenants, tenant.TenantsLoaded(tenant_models)).0
       #(Model(..model, tenants: tenants_model), effect.none())
     }
 
     TenantsResponse(Error(error)) -> {
       use <- handle_error(model, error)
       let tenants_model =
-        tenants.update(
+        tenant.update(
           model.tenants,
-          tenants.LoadError(
+          tenant.LoadError(
             "Couldn't load tenants. " <> api.error_message(error),
           ),
         ).0
@@ -630,8 +689,8 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     DashboardTenantsResponse(Ok(tenant_list)) -> {
       let tenant_models =
-        list.map(tenant_list.tenants, fn(t) {
-          dashboard.Tenant(id: t.id, name: t.name)
+        list.map(tenant_list.tenants, fn(tenant) {
+          dashboard.Tenant(id: tenant.id, name: tenant.name)
         })
       let dashboard_model =
         dashboard.update(
@@ -758,76 +817,92 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
     }
 
     // Document list page messages
-    DocumentListMsg(doc_list_msg) -> {
-      let #(doc_list_model, doc_list_effect) =
-        document_list.update(model.document_list, doc_list_msg)
-      let mapped_effect = effect.map(doc_list_effect, DocumentListMsg)
+    DocumentListMessage(document_list_message) -> {
+      let #(document_list_model, document_list_effect) =
+        document_list.update(model.document_list, document_list_message)
+      let mapped_effect = effect.map(document_list_effect, DocumentListMessage)
 
-      case doc_list_msg {
+      case document_list_message {
         document_list.Retry ->
           case model.session_token {
             Some(token) -> #(
-              Model(..model, document_list: doc_list_model),
+              Model(..model, document_list: document_list_model),
               api.list_documents(
                 token,
-                doc_list_model.tenant_id,
+                document_list_model.tenant_id,
                 DocumentListResponse,
               ),
             )
             None -> #(
-              Model(..model, document_list: doc_list_model),
+              Model(..model, document_list: document_list_model),
               mapped_effect,
             )
           }
-        _ -> #(Model(..model, document_list: doc_list_model), mapped_effect)
+        document_list.DocumentsLoaded(_)
+        | document_list.LoadError(_)
+        | document_list.UpdateSearch(_)
+        | document_list.UpdateSort(_) -> #(
+          Model(..model, document_list: document_list_model),
+          mapped_effect,
+        )
       }
     }
 
     // Document detail page messages
-    DocumentDetailMsg(doc_detail_msg) -> {
-      let #(doc_detail_model, doc_detail_effect) =
-        document_detail.update(model.document_detail, doc_detail_msg)
-      let mapped_effect = effect.map(doc_detail_effect, DocumentDetailMsg)
+    DocumentDetailMessage(document_detail_message) -> {
+      let #(document_detail_model, document_detail_effect) =
+        document_detail.update(model.document_detail, document_detail_message)
+      let mapped_effect =
+        effect.map(document_detail_effect, DocumentDetailMessage)
 
       // Handle pending actions that need API calls
       let api_effect = case model.session_token {
         Some(token) -> {
-          let tid = doc_detail_model.tenant_id
-          let did = doc_detail_model.document_id
+          let tenant_id = document_detail_model.tenant_id
+          let document_id = document_detail_model.document_id
 
           // Only the idle-to-loading transition starts a request. Other page
           // messages cannot duplicate a request that is already in flight.
           let deltas_effect = case
             model.document_detail.deltas_loading,
-            doc_detail_model.deltas_loading
+            document_detail_model.deltas_loading
           {
             False, True ->
               api.get_document_deltas(
                 token,
-                tid,
-                did,
-                doc_detail_model.deltas_from,
+                tenant_id,
+                document_id,
+                document_detail_model.deltas_from,
                 document_detail.page_size,
                 DocumentDeltasResponse,
               )
-            _, _ -> effect.none()
+            False, False | True, False | True, True -> effect.none()
           }
 
           let git_effect = case
             model.document_detail.git_loading,
-            doc_detail_model.git_loading
+            document_detail_model.git_loading
           {
             False, True ->
-              case doc_detail_model.git_view {
+              case document_detail_model.git_view {
                 document_detail.GitBlobView(sha, None) ->
-                  api.get_admin_blob(token, tid, sha, GitBlobResponse)
+                  api.get_admin_blob(token, tenant_id, sha, GitBlobResponse)
                 document_detail.GitTreeView(sha, None) ->
-                  api.get_admin_tree(token, tid, sha, False, GitTreeResponse)
+                  api.get_admin_tree(
+                    token,
+                    tenant_id,
+                    sha,
+                    False,
+                    GitTreeResponse,
+                  )
                 document_detail.GitCommitView(sha, None) ->
-                  api.get_admin_commit(token, tid, sha, GitCommitResponse)
-                _ -> effect.none()
+                  api.get_admin_commit(token, tenant_id, sha, GitCommitResponse)
+                document_detail.GitNone
+                | document_detail.GitBlobView(_, Some(_))
+                | document_detail.GitTreeView(_, Some(_))
+                | document_detail.GitCommitView(_, Some(_)) -> effect.none()
               }
-            _, _ -> effect.none()
+            False, False | True, False | True, True -> effect.none()
           }
 
           effect.batch([deltas_effect, git_effect])
@@ -836,14 +911,14 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       }
 
       #(
-        Model(..model, document_detail: doc_detail_model),
+        Model(..model, document_detail: document_detail_model),
         effect.batch([mapped_effect, api_effect]),
       )
     }
 
     // Tenant document count response (for tenant detail page)
-    TenantDocumentCountResponse(Ok(resp)) -> {
-      let count = list.length(resp.documents)
+    TenantDocumentCountResponse(Ok(response)) -> {
+      let count = list.length(response.documents)
       let detail_model =
         tenant_detail.set_document_count(model.tenant_detail, count)
       #(Model(..model, tenant_detail: detail_model), effect.none())
@@ -852,179 +927,179 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
     TenantDocumentCountResponse(Error(_)) -> #(model, effect.none())
 
     // Document list API response
-    DocumentListResponse(Ok(resp)) -> {
-      let doc_models =
-        list.map(resp.documents, fn(d) {
+    DocumentListResponse(Ok(response)) -> {
+      let document_models =
+        list.map(response.documents, fn(document) {
           document_list.Document(
-            id: d.id,
-            tenant_id: d.tenant_id,
-            sequence_number: d.sequence_number,
-            session_alive: d.session_alive,
+            id: document.id,
+            tenant_id: document.tenant_id,
+            sequence_number: document.sequence_number,
+            session_alive: document.session_alive,
           )
         })
-      let doc_list_model =
+      let document_list_model =
         document_list.update(
           model.document_list,
-          document_list.DocumentsLoaded(doc_models),
+          document_list.DocumentsLoaded(document_models),
         ).0
-      #(Model(..model, document_list: doc_list_model), effect.none())
+      #(Model(..model, document_list: document_list_model), effect.none())
     }
 
     DocumentListResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_list_model =
+      let document_list_model =
         document_list.update(
           model.document_list,
           document_list.LoadError(
             "Couldn't load documents. " <> api.error_message(error),
           ),
         ).0
-      #(Model(..model, document_list: doc_list_model), effect.none())
+      #(Model(..model, document_list: document_list_model), effect.none())
     }
 
     // Document detail API response
-    DocumentDetailResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    DocumentDetailResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.DocumentLoaded(resp),
+          document_detail.DocumentLoaded(response),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     DocumentDetailResponse(Error(api.ServerError(404, _))) -> {
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.DocumentLoadError("Document not found"),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     DocumentDetailResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.DocumentLoadError(
             "Couldn't load this document. " <> api.error_message(error),
           ),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    DocumentDeltasResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    DocumentDeltasResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.DeltasLoaded(resp.deltas),
+          document_detail.DeltasLoaded(response.deltas),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     DocumentDeltasResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.DeltasLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    DocumentSummariesResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    DocumentSummariesResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.SummariesLoaded(resp.summaries),
+          document_detail.SummariesLoaded(response.summaries),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     DocumentSummariesResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.SummariesLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    DocumentRefsResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    DocumentReferencesResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.RefsLoaded(resp.refs),
+          document_detail.ReferencesLoaded(response.references),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    DocumentRefsResponse(Error(error)) -> {
+    DocumentReferencesResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.RefsLoadError(api.error_message(error)),
+          document_detail.ReferencesLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    GitBlobResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    GitBlobResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.BlobLoaded(resp.blob),
+          document_detail.BlobLoaded(response.blob),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     GitBlobResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.GitLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    GitTreeResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    GitTreeResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.TreeLoaded(resp.tree),
+          document_detail.TreeLoaded(response.tree),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     GitTreeResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.GitLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
-    GitCommitResponse(Ok(resp)) -> {
-      let doc_detail_model =
+    GitCommitResponse(Ok(response)) -> {
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.CommitLoaded(resp.commit),
+          document_detail.CommitLoaded(response.commit),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     GitCommitResponse(Error(error)) -> {
       use <- handle_error(model, error)
-      let doc_detail_model =
+      let document_detail_model =
         document_detail.update(
           model.document_detail,
           document_detail.GitLoadError(api.error_message(error)),
         ).0
-      #(Model(..model, document_detail: doc_detail_model), effect.none())
+      #(Model(..model, document_detail: document_detail_model), effect.none())
     }
 
     Logout -> {
@@ -1040,17 +1115,24 @@ fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn view(model: Model) -> Element(Msg) {
-  div([class("app")], [view_route_announcer(model.route), view_content(model)])
+fn view(model: Model) -> Element(Message) {
+  html.div([attribute.class("app")], [
+    view_route_announcer(model.route),
+    view_content(model),
+  ])
 }
 
 /// Off-screen live region that names the current view. Because it stays in the
 /// DOM and only its text changes, screen readers announce SPA navigation that
 /// would otherwise be silent.
-fn view_route_announcer(route: Route) -> Element(Msg) {
-  div(
-    [class("sr-only"), attribute.role("status"), attribute.aria_live("polite")],
-    [text(announce_label(route))],
+fn view_route_announcer(route: Route) -> Element(Message) {
+  html.div(
+    [
+      attribute.class("sr-only"),
+      attribute.role("status"),
+      attribute.aria_live("polite"),
+    ],
+    [html.text(announce_label(route))],
   )
 }
 
@@ -1068,53 +1150,62 @@ fn announce_label(route: Route) -> String {
   }
 }
 
-fn view_content(model: Model) -> Element(Msg) {
+fn view_content(model: Model) -> Element(Message) {
   case model.route {
     router.Login ->
-      element.map(login.view(model.login, model.password_auth), LoginMsg)
+      element.map(
+        login.view(model.login, model.password_authentication),
+        LoginMessage,
+      )
 
     router.Register ->
-      case model.password_auth {
-        True -> element.map(register.view(model.register), RegisterMsg)
-        False -> element.map(login.view(model.login, False), LoginMsg)
+      case model.password_authentication {
+        True -> element.map(register.view(model.register), RegisterMessage)
+        False -> element.map(login.view(model.login, False), LoginMessage)
       }
 
     router.Dashboard ->
       view_authenticated_layout(
         model,
-        element.map(dashboard.view(model.dashboard), DashboardMsg),
+        element.map(dashboard.view(model.dashboard), DashboardMessage),
       )
 
     router.Tenants ->
       view_authenticated_layout(
         model,
-        element.map(tenants.view(model.tenants), TenantsMsg),
+        element.map(tenant.view(model.tenants), TenantsMessage),
       )
 
     router.TenantNew ->
       view_authenticated_layout(
         model,
-        element.map(tenant_new.view(model.tenant_new), TenantNewMsg),
+        element.map(tenant_new.view(model.tenant_new), TenantNewMessage),
       )
 
     router.TenantDetail(_id) ->
       view_authenticated_layout(
         model,
-        element.map(tenant_detail.view(model.tenant_detail), TenantDetailMsg),
+        element.map(
+          tenant_detail.view(model.tenant_detail),
+          TenantDetailMessage,
+        ),
       )
 
-    router.DocumentList(_tid) ->
+    router.DocumentList(_tenant_id) ->
       view_authenticated_layout(
         model,
-        element.map(document_list.view(model.document_list), DocumentListMsg),
+        element.map(
+          document_list.view(model.document_list),
+          DocumentListMessage,
+        ),
       )
 
-    router.DocumentDetail(_tid, _did) ->
+    router.DocumentDetail(_tenant_id, _document_id) ->
       view_authenticated_layout(
         model,
         element.map(
           document_detail.view(model.document_detail),
-          DocumentDetailMsg,
+          DocumentDetailMessage,
         ),
       )
 
@@ -1124,46 +1215,46 @@ fn view_content(model: Model) -> Element(Msg) {
 
 fn view_authenticated_layout(
   model: Model,
-  content: Element(Msg),
-) -> Element(Msg) {
-  div([class("authenticated-layout")], [
-    html.a([class("skip-link"), attribute.href("#main-content")], [
-      text("Skip to content"),
+  content: Element(Message),
+) -> Element(Message) {
+  html.div([attribute.class("authenticated-layout")], [
+    html.a([attribute.class("skip-link"), attribute.href("#main-content")], [
+      html.text("Skip to content"),
     ]),
-    view_nav(model),
-    html.main([class("main-content"), attribute.id("main-content")], [
+    view_navigation(model),
+    html.main([attribute.class("main-content"), attribute.id("main-content")], [
       view_flash(model.flash_message),
       content,
     ]),
   ])
 }
 
-fn view_flash(message: Option(String)) -> Element(Msg) {
+fn view_flash(message: Option(String)) -> Element(Message) {
   case message {
     None -> element.none()
     Some(message) ->
-      div(
+      html.div(
         [
-          class("alert alert-success app-flash"),
+          attribute.class("alert alert-success app-flash"),
           attribute.role("status"),
           attribute.aria_live("polite"),
         ],
         [
-          p([class("alert-message")], [text(message)]),
+          html.p([attribute.class("alert-message")], [html.text(message)]),
           html.button(
             [
-              class("flash-dismiss"),
+              attribute.class("flash-dismiss"),
               attribute.type_("button"),
               event.on_click(DismissFlash),
             ],
-            [text("Dismiss")],
+            [html.text("Dismiss")],
           ),
         ],
       )
   }
 }
 
-fn view_nav(model: Model) -> Element(Msg) {
+fn view_navigation(model: Model) -> Element(Message) {
   let user_name = case model.user {
     Some(user) -> user.display_name
     None -> "Guest"
@@ -1175,45 +1266,51 @@ fn view_nav(model: Model) -> Element(Msg) {
     | router.TenantDetail(_)
     | router.DocumentList(_)
     | router.DocumentDetail(_, _) -> True
-    _ -> False
+    router.Login | router.Register | router.Dashboard | router.NotFound -> False
   }
 
-  nav([class("nav"), attribute.aria_label("Primary")], [
-    div([class("nav-brand")], [
+  html.nav([attribute.class("nav"), attribute.aria_label("Primary")], [
+    html.div([attribute.class("nav-brand")], [
       html.a([attribute.href("/admin/dashboard")], [
-        html.span([class("brand-name")], [text("Floodgate Admin")]),
+        html.span([attribute.class("brand-name")], [
+          html.text("Floodgate Admin"),
+        ]),
       ]),
     ]),
-    div([class("nav-links")], [
-      view_nav_link("Dashboard", "/admin/dashboard", dashboard_active),
-      view_nav_link("Tenants", "/admin/tenants", tenants_active),
+    html.div([attribute.class("nav-links")], [
+      view_navigation_link("Dashboard", "/admin/dashboard", dashboard_active),
+      view_navigation_link("Tenants", "/admin/tenants", tenants_active),
     ]),
-    div([class("nav-user")], [
-      p([], [text(user_name)]),
+    html.div([attribute.class("nav-user")], [
+      html.p([], [html.text(user_name)]),
       html.button([attribute.type_("button"), event.on_click(Logout)], [
-        text("Logout"),
+        html.text("Logout"),
       ]),
     ]),
   ])
 }
 
-fn view_nav_link(label: String, path: String, active: Bool) -> Element(Msg) {
-  let attrs = case active {
+fn view_navigation_link(
+  label: String,
+  path: String,
+  active: Bool,
+) -> Element(Message) {
+  let attributes = case active {
     True -> [
-      class("nav-link nav-link-active"),
+      attribute.class("nav-link nav-link-active"),
       attribute.href(path),
       attribute.aria_current("page"),
     ]
-    False -> [class("nav-link"), attribute.href(path)]
+    False -> [attribute.class("nav-link"), attribute.href(path)]
   }
-  html.a(attrs, [text(label)])
+  html.a(attributes, [html.text(label)])
 }
 
-fn view_not_found() -> Element(Msg) {
-  div([class("page not-found")], [
-    h1([], [text("404 - Not Found")]),
-    p([], [text("The page you're looking for doesn't exist.")]),
-    html.a([attribute.href("/admin/login")], [text("Go to Login")]),
+fn view_not_found() -> Element(Message) {
+  html.div([attribute.class("page not-found")], [
+    html.h1([], [html.text("404 - Not Found")]),
+    html.p([], [html.text("The page you're looking for doesn't exist.")]),
+    html.a([attribute.href("/admin/login")], [html.text("Go to Login")]),
   ])
 }
 
@@ -1221,7 +1318,7 @@ fn view_not_found() -> Element(Msg) {
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn main() {
+pub fn main() -> Nil {
   let app = lustre.application(init, update, view)
   let assert Ok(_) = lustre.start(app, "#app", Nil)
   Nil

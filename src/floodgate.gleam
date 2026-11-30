@@ -11,8 +11,8 @@ import beryl/wire
 import beryl_mist
 import floodgate/admin_auth
 import floodgate/auth
-import floodgate/doc_state
 import floodgate/document_channel
+import floodgate/document_state
 import floodgate/git
 import floodgate/initial_summary
 import floodgate/memory_store
@@ -45,6 +45,7 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
+import gleam/time/timestamp
 import gleam/uri
 import mist
 import signet/jwt
@@ -72,7 +73,7 @@ pub type AuthConfig {
     /// `floodgate/oauth.build_config` for how (and when) these are validated.
     github: oauth.GitHubConfig,
     /// The CSRF-state actor backing `/auth/github`'s two-phase flow.
-    oauth_state: process.Subject(oauth_state.Msg),
+    oauth_state: process.Subject(oauth_state.Message),
     /// `FLOODGATE_ADMIN_GITHUB_USERS`, parsed — see
     /// `admin_auth.github_login_allowed` for the allow-list decision.
     admin_github_users: option.Option(List(String)),
@@ -80,7 +81,7 @@ pub type AuthConfig {
     admin_session_ttl_seconds: Int,
     /// Directory the `floodgate_admin` Lustre SPA's build output (and its
     /// `index.html`) is served from — `FLOODGATE_ADMIN_STATIC_DIR`.
-    admin_static_dir: String,
+    admin_static_directory: String,
   )
 }
 
@@ -99,14 +100,14 @@ pub fn backend_from_name(
   name: String,
 ) -> Result(store.Backend, StorageBackendError) {
   case name {
-    "ets" | "shelf" -> Ok(shelf_store.supervised(storage_data_dir()))
+    "ets" | "shelf" -> Ok(shelf_store.supervised(storage_data_directory()))
     "memory" -> Ok(memory_store.supervised())
     unsupported -> Error(UnsupportedStorageBackend(unsupported))
   }
 }
 
 /// Directory for the shelf DETS files, overridable via FLOODGATE_DATA_DIR.
-fn storage_data_dir() -> String {
+fn storage_data_directory() -> String {
   getenv("FLOODGATE_DATA_DIR", "priv/floodgate_data")
 }
 
@@ -136,7 +137,7 @@ fn origin_policy() -> origin.OriginPolicy {
 fn positive_env(name: String, default: Int) -> Int {
   case int.parse(getenv(name, "")) {
     Ok(value) if value > 0 -> value
-    _ -> default
+    Ok(_) | Error(_) -> default
   }
 }
 
@@ -146,7 +147,7 @@ fn positive_env(name: String, default: Int) -> Int {
 fn limit_env(name: String, default: Int) -> Int {
   case int.parse(getenv(name, "")) {
     Ok(value) if value >= 0 -> value
-    _ -> default
+    Ok(_) | Error(_) -> default
   }
 }
 
@@ -157,7 +158,7 @@ pub fn start(
   start_with_backend(
     configured_tenant,
     jwt_secret,
-    shelf_store.supervised(storage_data_dir()),
+    shelf_store.supervised(storage_data_directory()),
   )
 }
 
@@ -199,13 +200,24 @@ pub fn start_with_backend(
       per_second: limit_env("FLOODGATE_JOIN_RATE", 100),
       burst: limit_env("FLOODGATE_JOIN_BURST", 200),
     )
+  use Nil <- result.try(
+    beryl.validate_config(config)
+    |> result.map_error(fn(error) {
+      beryl_error.from_actor_start_error(
+        actor.InitFailed(string.inspect(error)),
+      )
+    }),
+  )
   // Server-backed presence (`presence_v1`).
   let presence_name = presence_worker.new_name()
   use presence_config <- result.try(
     presence.default_config(presence_replica())
     |> presence_replication,
   )
-  let registration = document_channel.new_registration()
+  use registration <- result.try(
+    document_channel.new_registration()
+    |> result.map_error(beryl_error.from_actor_start_error),
+  )
   let #(presence_handle, presence_spec) =
     presence_config
     |> presence.with_on_diff(fn(diff) {
@@ -221,7 +233,7 @@ pub fn start_with_backend(
   // as the name of the registry's ETS table.
   let session_name = session.new_name()
   let document_session = session.from_name(session_name, storage)
-  let assert Ok(#(sockets, beryl_spec)) =
+  use #(sockets, beryl_spec) <- result.try(
     channel.child_spec(config, handlers: [
       document_channel.new(
         document_session,
@@ -230,6 +242,13 @@ pub fn start_with_backend(
         max_frame_bytes,
       ),
     ])
+    |> result.map_error(fn(error) {
+      document_channel.stop_registration(registration)
+      beryl_error.from_actor_start_error(
+        actor.InitFailed(string.inspect(error)),
+      )
+    }),
+  )
   document_channel.set_sockets(registration, sockets)
   case
     static_supervisor.new(static_supervisor.OneForOne)
@@ -255,18 +274,32 @@ pub fn start_with_backend(
         },
       ),
     )
-    |> static_supervisor.start()
+    |> store.start_supervisor()
   {
-    Ok(_) -> {
+    Ok(started) -> {
       // Idempotent: creates the tenant if this is the first boot against
       // `storage` (or the memory backend, which never has one yet), leaves it
       // untouched if a previous boot (or the admin API) already registered it.
       // See `store.ensure_startup_tenant` for why this preserves existing
       // deployments across a persistent restart.
-      store.ensure_startup_tenant(storage, configured_tenant, jwt_secret)
-      Ok(#(sockets, document_session))
+      case store.ensure_startup_tenant(storage, configured_tenant, jwt_secret) {
+        Ok(Nil) -> Ok(#(sockets, document_session))
+        Error(Nil) -> {
+          document_channel.stop_registration(registration)
+          process.unlink(started.pid)
+          process.send_exit(started.pid)
+          Error(
+            beryl_error.from_actor_start_error(actor.InitFailed(
+              "Startup tenant storage is unavailable",
+            )),
+          )
+        }
+      }
     }
-    Error(e) -> Error(beryl_error.from_actor_start_error(e))
+    Error(e) -> {
+      document_channel.stop_registration(registration)
+      Error(beryl_error.from_actor_start_error(e))
+    }
   }
 }
 
@@ -338,7 +371,7 @@ fn phoenix_transport_config() -> transport_server.TransportConfig(
 }
 
 pub fn serve(port: Int) -> Result(Nil, Nil) {
-  serve_with_backend(port, shelf_store.supervised(storage_data_dir()))
+  serve_with_backend(port, shelf_store.supervised(storage_data_directory()))
 }
 
 /// Serve the complete REST and socket surface with the supplied backend.
@@ -366,58 +399,70 @@ pub fn serve_with_backend(
       // it separate means adding it never changes `start_with_backend`'s
       // return shape, which callers (including every existing test) already
       // destructure positionally.
-      let oauth_state_name = oauth_state.new_name()
-      let assert Ok(_) =
-        static_supervisor.new(static_supervisor.OneForOne)
-        |> static_supervisor.add(oauth_state.child_spec(oauth_state_name))
-        |> static_supervisor.start()
-      let config =
-        AuthConfig(
-          storage,
-          token_mint_secret,
-          getenv("FLOODGATE_TOKEN_MINT_USER_ID", "floodgate-token-mint"),
-          getenv("FLOODGATE_TOKEN_MINT_USER_NAME", "Floodgate Token Mint"),
-          getenv("FLOODGATE_ADMIN_KEY", ""),
-          getenv("FLOODGATE_ADMIN_LOCAL_BYPASS", "") == "true",
-          oauth.GitHubConfig(
-            client_id: getenv("FLOODGATE_GITHUB_CLIENT_ID", ""),
-            client_secret: getenv("FLOODGATE_GITHUB_CLIENT_SECRET", ""),
-            // Falls back to the already-configured public URL rather than
-            // requiring a third, usually-identical variable — see
-            // FLOODGATE_GITHUB_REDIRECT_URI in the README if a deployment
-            // fronts Floodgate at a different host for the OAuth callback.
-            redirect_uri: case getenv("FLOODGATE_GITHUB_REDIRECT_URI", "") {
-              "" -> public_url <> "/auth/github/callback"
-              explicit -> explicit
-            },
-          ),
-          process.named_subject(oauth_state_name),
-          admin_auth.parse_allowlist(getenv("FLOODGATE_ADMIN_GITHUB_USERS", "")),
-          positive_env(
-            "FLOODGATE_ADMIN_SESSION_TTL_SECONDS",
-            admin_auth.default_session_ttl_seconds,
-          ),
-          getenv("FLOODGATE_ADMIN_STATIC_DIR", "priv/static/admin"),
-        )
-      case start_with_backend(configured_tenant, jwt_secret, storage) {
-        Error(_) -> Error(Nil)
-        Ok(#(channels, document_session)) -> {
-          let assert Ok(_) =
-            socketio_transport.handler(channels, origin_policy(), fn(req) {
-              beryl_mist.upgrade(
-                req,
-                channels,
-                phoenix_transport_config(),
-                fn() { rest(document_session, config, public_url, req) },
-              )
+      // Start in a lifetime owner: routine linked-start failures cannot kill
+      // this reusable caller. Its normal failed initialization also releases
+      // the OAuth, registration, and runtime owners already started inside it.
+      let startup =
+        store.start_owned(fn() {
+          let oauth_state_name = oauth_state.new_name()
+          use _ <- result.try(
+            static_supervisor.new(static_supervisor.OneForOne)
+            |> static_supervisor.add(oauth_state.child_spec(oauth_state_name))
+            |> store.start_supervisor,
+          )
+          let config =
+            AuthConfig(
+              storage,
+              token_mint_secret,
+              getenv("FLOODGATE_TOKEN_MINT_USER_ID", "floodgate-token-mint"),
+              getenv("FLOODGATE_TOKEN_MINT_USER_NAME", "Floodgate Token Mint"),
+              getenv("FLOODGATE_ADMIN_KEY", ""),
+              getenv("FLOODGATE_ADMIN_LOCAL_BYPASS", "") == "true",
+              oauth.GitHubConfig(
+                client_id: getenv("FLOODGATE_GITHUB_CLIENT_ID", ""),
+                client_secret: getenv("FLOODGATE_GITHUB_CLIENT_SECRET", ""),
+                // Falls back to the already-configured public URL rather than
+                // requiring a third, usually-identical variable — see
+                // FLOODGATE_GITHUB_REDIRECT_URI in the README if a deployment
+                // fronts Floodgate at a different host for the OAuth callback.
+                redirect_uri: case getenv("FLOODGATE_GITHUB_REDIRECT_URI", "") {
+                  "" -> public_url <> "/auth/github/callback"
+                  explicit -> explicit
+                },
+              ),
+              process.named_subject(oauth_state_name),
+              admin_auth.parse_allowlist(getenv(
+                "FLOODGATE_ADMIN_GITHUB_USERS",
+                "",
+              )),
+              positive_env(
+                "FLOODGATE_ADMIN_SESSION_TTL_SECONDS",
+                admin_auth.default_session_ttl_seconds,
+              ),
+              getenv("FLOODGATE_ADMIN_STATIC_DIR", "priv/static/admin"),
+            )
+          use #(channels, document_session) <- result.try(
+            start_with_backend(configured_tenant, jwt_secret, storage)
+            |> result.map_error(fn(error) {
+              actor.InitFailed(string.inspect(error))
+            }),
+          )
+          socketio_transport.handler(channels, origin_policy(), fn(req) {
+            beryl_mist.upgrade(req, channels, phoenix_transport_config(), fn() {
+              rest(document_session, config, public_url, req)
             })
-            |> mist.new
-            |> mist.port(port)
-            // Mist binds to localhost by default, which is unreachable from
-            // outside a container. FLOODGATE_BIND overrides it; the Docker
-            // image sets 0.0.0.0.
-            |> mist.bind(getenv("FLOODGATE_BIND", "localhost"))
-            |> mist.start
+          })
+          |> mist.new
+          |> mist.port(port)
+          // Mist binds to localhost by default, which is unreachable from
+          // outside a container. FLOODGATE_BIND overrides it; the Docker
+          // image sets 0.0.0.0.
+          |> mist.bind(getenv("FLOODGATE_BIND", "localhost"))
+          |> mist.start
+        })
+      case startup {
+        Error(_) -> Error(Nil)
+        Ok(_) -> {
           process.sleep_forever()
           Ok(Nil)
         }
@@ -448,7 +493,7 @@ fn rest(
     // file-serving + SPA-fallback contract.
     method, ["admin", ..path_parts]
       if method == http.Get || method == http.Head
-    -> static.serve(config.admin_static_dir, path_parts)
+    -> static.serve(config.admin_static_directory, path_parts)
     // GitHub OAuth for the admin session — see `floodgate/oauth`.
     http.Get, ["auth", "github"] -> oauth_begin_response(config, req)
     http.Get, ["auth", "github", "callback"] ->
@@ -459,7 +504,8 @@ fn rest(
     http.Get, ["api", "auth", "config"] -> auth_config_response()
     http.Get, ["api", "auth", "me"] ->
       case session_user(req, config) {
-        Error(_) -> session_unauthorized()
+        Error(store.NotFound) -> session_unauthorized()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(user) -> me_response(user)
       }
     http.Post, ["api", "auth", "logout"] ->
@@ -470,9 +516,13 @@ fn rest(
             Error(_) -> session_unauthorized()
             Ok(token) ->
               case store.get_admin_session(config.storage, token) {
-                Error(_) -> session_unauthorized()
+                Error(store.NotFound) -> session_unauthorized()
+                Error(store.Unavailable) -> storage_unavailable()
                 Ok(_) -> {
-                  store.delete_admin_session(config.storage, token)
+                  use Nil <- storage_response(store.delete_admin_session(
+                    config.storage,
+                    token,
+                  ))
                   logout_response(public_url)
                 }
               }
@@ -485,28 +535,32 @@ fn rest(
     // FLOODGATE_ADMIN_KEY — see `authorize_admin`.
     http.Get, ["api", "tenants"] ->
       case authorize_admin(req, config) {
-        Error(_) -> admin_unauthorized()
+        Error(store.NotFound) -> admin_unauthorized()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(_) -> tenants_list_response(storage)
       }
     http.Post, ["api", "tenants"] ->
       case authorize_admin(req, config) {
-        Error(_) -> admin_unauthorized()
+        Error(store.NotFound) -> admin_unauthorized()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(_) -> tenant_create_response(storage, read_body(req))
       }
     method, ["api", "tenants", id]
       if method == http.Get || method == http.Delete
     ->
       case authorize_admin(req, config) {
-        Error(_) -> admin_unauthorized()
+        Error(store.NotFound) -> admin_unauthorized()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(_) ->
-          case method {
-            http.Get -> tenant_show_response(storage, id)
-            _ -> tenant_delete_response(storage, id)
+          case method == http.Get {
+            True -> tenant_show_response(storage, id)
+            False -> tenant_delete_response(storage, id)
           }
       }
     http.Post, ["api", "tenants", id, "secrets", slot] ->
       case authorize_admin(req, config) {
-        Error(_) -> admin_unauthorized()
+        Error(store.NotFound) -> admin_unauthorized()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(_) -> tenant_regenerate_secret_response(storage, id, slot)
       }
     http.Post, ["documents", tenant] -> {
@@ -535,8 +589,9 @@ fn rest(
         session.exists(document_session, topic(tenant, document_id))
       {
         Error(e), _ -> auth_error_response(e)
-        _, False -> not_found()
-        Ok(_), True ->
+        Ok(_), Error(Nil) -> storage_unavailable()
+        Ok(_), Ok(False) -> not_found()
+        Ok(_), Ok(True) ->
           json.object([
             #("ordererUrl", json.string(public_url)),
             #("historianUrl", json.string(public_url <> "/repos/" <> tenant)),
@@ -553,26 +608,9 @@ fn rest(
     http.Get, ["deltas", tenant, document_id] ->
       deltas_response(document_session, config, req, tenant, document_id, True)
     http.Get, ["documents", tenant, document_id] -> {
-      case
-        authorize_read(req, config, tenant, document_id),
-        session.exists(document_session, topic(tenant, document_id))
-      {
-        Error(e), _ -> auth_error_response(e)
-        _, False -> not_found()
-        Ok(_), True ->
-          json.object([
-            #("id", json.string(document_id)),
-            #("tenantId", json.string(tenant)),
-            #(
-              "sequenceNumber",
-              json.int(session.sequence_number(
-                document_session,
-                topic(tenant, document_id),
-              )),
-            ),
-          ])
-          |> json.to_string
-          |> json_response(200)
+      case authorize_read(req, config, tenant, document_id) {
+        Error(error) -> auth_error_response(error)
+        Ok(_) -> document_response(document_session, tenant, document_id)
       }
     }
     method, ["documents", tenant, document_id]
@@ -627,7 +665,8 @@ fn rest(
           let document_topic = topic(tenant, claims.document_id)
           let body = read_body(req)
           case git.create(storage, document_topic, kind, body) {
-            Error(_) -> bad_request()
+            Error(git.InvalidObject) -> bad_request()
+            Error(git.ObjectStorageUnavailable) -> storage_unavailable()
             // Levee's GitController returns `{sha, url}` for a created blob but
             // the *whole* object for a created tree or commit — same shape its
             // GET returns. Match that, or clients reading `tree`/`message` off
@@ -654,7 +693,7 @@ fn rest(
                   |> json_response(201)
                 _ ->
                   case git.fetch_kind(storage, document_topic, kind, sha) {
-                    Error(_) -> bad_request()
+                    Error(_) -> storage_unavailable()
                     Ok(data) ->
                       case
                         git.object_response(
@@ -668,7 +707,9 @@ fn rest(
                           False,
                         )
                       {
-                        Error(_) -> bad_request()
+                        Error(git.InvalidObject) -> bad_request()
+                        Error(git.ObjectStorageUnavailable) ->
+                          storage_unavailable()
                         Ok(object) ->
                           object |> json.to_string |> json_response(201)
                       }
@@ -697,7 +738,12 @@ fn rest(
               _ -> Ok(option.None)
             })
             git.fetch_kind(storage, document_topic, kind, sha)
-            |> result.replace_error(404)
+            |> result.map_error(fn(error) {
+              case error {
+                store.NotFound -> 404
+                store.Unavailable -> 503
+              }
+            })
           }
           case fetched {
             Error(503) -> storage_unavailable()
@@ -708,7 +754,7 @@ fn rest(
                 |> result.unwrap([])
               let recursive = case list.key_find(query, "recursive") {
                 Ok("1") -> True
-                _ -> False
+                Ok(_) | Error(_) -> False
               }
               case
                 git.object_response(
@@ -723,14 +769,25 @@ fn rest(
                 )
               {
                 Ok(object) -> object |> json.to_string |> json_response(200)
-                Error(_) -> bad_request()
+                Error(git.InvalidObject) -> bad_request()
+                Error(git.ObjectStorageUnavailable) -> storage_unavailable()
               }
             }
           }
         }
       }
     }
-    _, _ -> response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    http.Get, _
+    | http.Post, _
+    | http.Put, _
+    | http.Patch, _
+    | http.Delete, _
+    | http.Head, _
+    | http.Options, _
+    | http.Trace, _
+    | http.Connect, _
+    | http.Other(_), _
+    -> response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
   }
 }
 
@@ -744,7 +801,8 @@ fn token_mint_response(
     config.token_mint_secret,
     request.get_header(req, "authorization")
   {
-    Error(Nil), _, _ -> unauthorized()
+    Error(store.Unavailable), _, _ -> storage_unavailable()
+    Error(store.NotFound), _, _ -> unauthorized()
     _, None, _ -> not_found()
     _, _, Error(_) -> unauthorized()
     Ok(#(secret1, _secret2)), Some(mint_secret), Ok(authorization) ->
@@ -758,7 +816,7 @@ fn token_mint_response(
             Ok(mint_request) ->
               case mint_request.tenant_id {
                 Some(body_tenant) if body_tenant != tenant -> unauthorized()
-                _ -> {
+                Some(_) | None -> {
                   let expires_in = 3600
                   let token =
                     auth.mint_token(
@@ -826,7 +884,8 @@ fn tenant_secrets_and_header(
     store.get_tenant_secrets(storage, tenant),
     request.get_header(req, "authorization")
   {
-    Error(Nil), _ -> Error(auth.UnknownTenant(tenant))
+    Error(store.Unavailable), _ -> Error(auth.StorageUnavailable)
+    Error(store.NotFound), _ -> Error(auth.UnknownTenant(tenant))
     _, Error(_) -> Error(auth.MissingAuthorization)
     Ok(#(secret1, secret2)), Ok(authorization) ->
       Ok(#(authorization, [secret1, secret2]))
@@ -947,7 +1006,7 @@ fn commits_response(
         Ok(value) ->
           case int.parse(value) {
             Ok(count) if count > 0 -> Ok(count)
-            _ -> Error(Nil)
+            Ok(_) | Error(_) -> Error(Nil)
           }
       }
       case list.key_find(query, "sha"), count {
@@ -1011,17 +1070,26 @@ fn refs_response(
         )
       {
         Error(_) -> storage_unavailable()
-        Ok(_) ->
-          git.list_refs(storage, tenant)
-          |> list.filter(fn(ref) {
-            !foreign_document_ref(storage, tenant, claims.document_id, ref.0)
-          })
-          |> list.map(fn(ref) {
-            git.ref_response(public_url, tenant, ref.0, ref.1)
+        Ok(_) -> {
+          use refs <- storage_response(git.list_refs(storage, tenant))
+          use visible <- storage_response(
+            list.try_map(refs, fn(ref) {
+              foreign_document_ref(storage, tenant, claims.document_id, ref.0)
+              |> result.map(fn(foreign) { #(ref, foreign) })
+            }),
+          )
+          visible
+          |> list.filter_map(fn(entry) {
+            case entry.1 {
+              True -> Error(Nil)
+              False ->
+                Ok(git.ref_response(public_url, tenant, entry.0.0, entry.0.1))
+            }
           })
           |> json.preprocessed_array
           |> json.to_string
           |> json_response(200)
+        }
       }
   }
 }
@@ -1079,8 +1147,9 @@ fn ref_response(
         Error(e) -> auth_error_response(e)
         Ok(claims) ->
           case foreign_document_ref(storage, tenant, claims.document_id, ref) {
-            True -> not_found()
-            False -> {
+            Error(Nil) -> storage_unavailable()
+            Ok(True) -> not_found()
+            Ok(False) -> {
               let resolved = case
                 git.head_document(ref) == option.Some(claims.document_id)
               {
@@ -1093,7 +1162,11 @@ fn ref_response(
                     option.map(summary, fn(value) { value.0 })
                   })
                 False ->
-                  Ok(option.from_result(git.get_ref(storage, tenant, ref)))
+                  case git.get_ref(storage, tenant, ref) {
+                    Ok(sha) -> Ok(Some(sha))
+                    Error(store.NotFound) -> Ok(None)
+                    Error(store.Unavailable) -> Error(git.StorageUnavailable)
+                  }
               }
               case resolved {
                 Error(_) -> storage_unavailable()
@@ -1133,7 +1206,14 @@ fn ref_response(
               |> json_response(200)
           }
       }
-    _ -> not_found()
+    http.Post
+    | http.Put
+    | http.Delete
+    | http.Head
+    | http.Options
+    | http.Trace
+    | http.Connect
+    | http.Other(_) -> not_found()
   }
 }
 
@@ -1142,11 +1222,11 @@ fn foreign_document_ref(
   tenant: String,
   caller_document: String,
   ref: String,
-) -> Bool {
+) -> Result(Bool, Nil) {
   case git.head_document(ref) {
     option.Some(document_id) if document_id != caller_document ->
-      doc_state.stored_document_exists(storage, topic(tenant, document_id))
-    _ -> False
+      document_state.stored_document_exists(storage, topic(tenant, document_id))
+    Some(_) | None -> Ok(False)
   }
 }
 
@@ -1200,8 +1280,9 @@ fn deltas_response(
     session.exists(document_session, topic(tenant, document_id))
   {
     Error(e), _ -> auth_error_response(e)
-    _, False -> not_found()
-    Ok(_), True -> {
+    Ok(_), Error(Nil) -> storage_unavailable()
+    Ok(_), Ok(False) -> not_found()
+    Ok(_), Ok(True) -> {
       let query =
         uri.parse_query(req.query |> option.unwrap("")) |> result.unwrap([])
       let from = case list.key_find(query, "from") {
@@ -1213,8 +1294,13 @@ fn deltas_response(
           int.parse(value) |> result.unwrap(9_223_372_036_854_775_807)
         Error(_) -> 9_223_372_036_854_775_807
       }
+      use stored_ops <- storage_response(session.since(
+        document_session,
+        topic(tenant, document_id),
+        from,
+      ))
       let ops =
-        session.since(document_session, topic(tenant, document_id), from)
+        stored_ops
         |> list.filter(fn(op) { op.0 <= to })
         |> list.sort(fn(a, b) { int.compare(a.0, b.0) })
         |> list.take(2000)
@@ -1252,9 +1338,10 @@ fn create_document(
       )
     })
   {
-    session.AlreadyExists -> conflict()
-    session.InvalidInitialSummary -> bad_request()
-    session.Created -> {
+    Error(Nil) -> storage_unavailable()
+    Ok(session.AlreadyExists) -> conflict()
+    Ok(session.InvalidInitialSummary) -> bad_request()
+    Ok(session.Created) -> {
       create_response(document_id, tenant, public_url, enable_discovery(body))
       |> json.to_string
       |> json_response(201)
@@ -1330,14 +1417,22 @@ pub fn requested_document_id(body: String) -> option.Option(String) {
 /// not entitled (wrong tenant/document, missing scope). Floodgate keeps 401
 /// there because the two statuses are not interchangeable to a Fluid client:
 /// 401 prompts a token refresh and retry, 403 is fatal. See ADR-009.
-pub fn auth_error_status(_error: auth.AuthError) -> Int {
-  401
+pub fn auth_error_status(error: auth.AuthError) -> Int {
+  case error {
+    auth.StorageUnavailable -> 503
+    auth.MissingAuthorization
+    | auth.BadFormat
+    | auth.BadSignature
+    | auth.BadClaims(_)
+    | auth.UnknownTenant(_) -> 401
+  }
 }
 
 /// Rejection message, matching levee's wording closely enough that clients
 /// keying off the text behave identically against either server.
 pub fn auth_error_message(error: auth.AuthError) -> String {
   case error {
+    auth.StorageUnavailable -> "Storage is unavailable"
     auth.MissingAuthorization -> "Missing Authorization header"
     auth.BadFormat ->
       "Invalid Authorization header format. Expected: Bearer <token>"
@@ -1407,8 +1502,8 @@ fn storage_unavailable() -> response.Response(mist.ResponseData) {
 fn authorize_admin(
   req: request.Request(mist.Connection),
   config: AuthConfig,
-) -> Result(Nil, Nil) {
-  case
+) -> Result(Nil, store.ReadError) {
+  use authorized <- result.try(
     admin_access_authorized(
       config.local_admin_bypass,
       request.get_header(req, "authorization"),
@@ -1417,9 +1512,11 @@ fn authorize_admin(
       config.storage,
       now_seconds(),
     )
-  {
+    |> result.replace_error(store.Unavailable),
+  )
+  case authorized {
     True -> Ok(Nil)
-    False -> Error(Nil)
+    False -> Error(store.NotFound)
   }
 }
 
@@ -1430,43 +1527,45 @@ pub fn admin_access_authorized(
   admin_key: String,
   storage: store.Backend,
   now: Int,
-) -> Bool {
-  local_admin_bypass
-  || admin_credentials_authorized(
-    authorization,
-    session_cookie,
-    admin_key,
-    storage,
-    now,
-  )
+) -> Result(Bool, Nil) {
+  case local_admin_bypass {
+    True -> Ok(True)
+    False ->
+      admin_credentials_authorized(
+        authorization,
+        session_cookie,
+        admin_key,
+        storage,
+        now,
+      )
+  }
 }
 
-/// Authorize either the automation key, a bearer admin session, or the
-/// HttpOnly admin-session cookie. Explicit credentials and clock keep this
-/// decision directly testable without a live HTTP server.
+/// Authorize an automation key or an admin session. Storage failures are not
+/// invalid credentials, and must remain visible to the request handler.
 pub fn admin_credentials_authorized(
   authorization: Result(String, Nil),
   session_cookie: Result(String, Nil),
   admin_key: String,
   storage: store.Backend,
   now: Int,
-) -> Bool {
-  let header_authorized = case authorization {
-    Error(_) -> False
+) -> Result(Bool, Nil) {
+  use header_authorized <- result.try(case authorization {
+    Error(_) -> Ok(False)
     Ok(value) ->
       case admin_key {
         "" -> admin_session_header_authorized(value, storage, now)
         key ->
           case auth.verify_admin_authorization(value, key) {
-            Ok(_) -> True
+            Ok(_) -> Ok(True)
             Error(_) -> admin_session_header_authorized(value, storage, now)
           }
       }
-  }
+  })
   case header_authorized, session_cookie {
-    True, _ -> True
+    True, _ -> Ok(True)
     False, Ok(token) -> admin_session_token_authorized(token, storage, now)
-    False, Error(_) -> False
+    False, Error(_) -> Ok(False)
   }
 }
 
@@ -1474,9 +1573,9 @@ fn admin_session_header_authorized(
   authorization: String,
   storage: store.Backend,
   now: Int,
-) -> Bool {
+) -> Result(Bool, Nil) {
   case auth.extract_token(authorization) {
-    Error(_) -> False
+    Error(_) -> Ok(False)
     Ok(token) -> admin_session_token_authorized(token, storage, now)
   }
 }
@@ -1485,12 +1584,20 @@ fn admin_session_token_authorized(
   token: String,
   storage: store.Backend,
   now: Int,
-) -> Bool {
+) -> Result(Bool, Nil) {
   case store.get_admin_session(storage, token) {
-    Error(_) -> False
+    Error(store.NotFound) -> Ok(False)
+    Error(store.Unavailable) -> Error(Nil)
     Ok(session) ->
-      admin_auth.session_valid(session, now)
-      && { store.get_admin_user(storage, session.user_id) |> result.is_ok }
+      case admin_auth.session_valid(session, now) {
+        False -> Ok(False)
+        True ->
+          case store.get_admin_user(storage, session.user_id) {
+            Ok(_) -> Ok(True)
+            Error(store.NotFound) -> Ok(False)
+            Error(store.Unavailable) -> Error(Nil)
+          }
+      }
   }
 }
 
@@ -1537,13 +1644,13 @@ fn admin_not_found() -> response.Response(mist.ResponseData) {
 /// Levee bearer token exists.
 const admin_session_cookie_name = "floodgate_admin_session"
 
-/// `Result(user, Nil)` for a request carrying either a valid authorization
-/// header (what the admin UI actually sends — see its `api.gleam`) or the
-/// admin session cookie. The header takes precedence when both are present.
+/// Resolve an admin user from an authorization header or session cookie.
+/// The header takes precedence. Invalid credentials return `NotFound`;
+/// storage failures return `Unavailable`.
 pub fn session_user(
   req: request.Request(mist.Connection),
   config: AuthConfig,
-) -> Result(admin_auth.AdminUser, Nil) {
+) -> Result(admin_auth.AdminUser, store.ReadError) {
   case config.local_admin_bypass {
     True ->
       Ok(admin_auth.new_admin_user(
@@ -1554,13 +1661,12 @@ pub fn session_user(
         0,
       ))
     False -> {
-      use token <- result.try(session_token(req))
-      use session <- result.try(
-        store.get_admin_session(config.storage, token)
-        |> result.replace_error(Nil),
+      use token <- result.try(
+        session_token(req) |> result.replace_error(store.NotFound),
       )
+      use session <- result.try(store.get_admin_session(config.storage, token))
       case admin_auth.session_valid(session, now_seconds()) {
-        False -> Error(Nil)
+        False -> Error(store.NotFound)
         True -> store.get_admin_user(config.storage, session.user_id)
       }
     }
@@ -1710,7 +1816,17 @@ fn oauth_callback_response(
                     "Authentication failed, please try again",
                   )
               }
-            _ ->
+            vestibule_error.StateMismatchKind
+            | vestibule_error.InvalidNonceKind
+            | vestibule_error.MissingCallbackParamKind
+            | vestibule_error.CodeExchangeKind
+            | vestibule_error.HttpKind
+            | vestibule_error.DecodeKind
+            | vestibule_error.NetworkKind
+            | vestibule_error.ConfigKind
+            | vestibule_error.RefreshUnsupportedKind
+            | vestibule_error.CustomKind
+            | vestibule_error.OtherKind ->
               oauth_error_response(
                 401,
                 "auth_failed",
@@ -1753,7 +1869,9 @@ pub fn handle_successful_auth(
       now,
     )
   {
-    Error(Nil) -> redirect_response(admin_url_with_error("not_authorized"))
+    Error(store.NotFound) ->
+      redirect_response(admin_url_with_error("not_authorized"))
+    Error(store.Unavailable) -> storage_unavailable()
     Ok(user) -> {
       let session =
         admin_auth.new_admin_session(
@@ -1761,7 +1879,10 @@ pub fn handle_successful_auth(
           now,
           config.admin_session_ttl_seconds,
         )
-      store.put_admin_session(config.storage, session)
+      use Nil <- storage_response(store.put_admin_session(
+        config.storage,
+        session,
+      ))
       redirect_response("/admin")
       |> set_admin_session_cookie(public_url, session, config)
     }
@@ -1771,8 +1892,8 @@ pub fn handle_successful_auth(
 /// Look up (or, if allowed, create) the `AdminUser` for a GitHub identity —
 /// the composition of `store.get_admin_user`/`put_admin_user` and
 /// `admin_auth.github_login_allowed`/`new_admin_user` the OAuth callback
-/// needs. `Error(Nil)` means the identity is not — and, with no admin yet and
-/// no allow-list, cannot become — an admin.
+/// needs. `NotFound` means this identity cannot become an admin;
+/// `Unavailable` means the storage operation failed.
 pub fn find_or_create_admin_user(
   config: AuthConfig,
   github_id: String,
@@ -1780,19 +1901,24 @@ pub fn find_or_create_admin_user(
   display_name: String,
   email: String,
   now: Int,
-) -> Result(admin_auth.AdminUser, Nil) {
+) -> Result(admin_auth.AdminUser, store.ReadError) {
   case store.get_admin_user(config.storage, github_id) {
     Ok(user) -> Ok(user)
-    Error(Nil) -> {
+    Error(store.Unavailable) -> Error(store.Unavailable)
+    Error(store.NotFound) -> {
+      use count <- result.try(
+        store.admin_user_count(config.storage)
+        |> result.replace_error(store.Unavailable),
+      )
       case
         admin_auth.github_login_allowed(
           github_username,
           config.admin_github_users,
           False,
-          store.admin_user_count(config.storage) > 0,
+          count > 0,
         )
       {
-        False -> Error(Nil)
+        False -> Error(store.NotFound)
         True -> {
           let user =
             admin_auth.new_admin_user(
@@ -1802,7 +1928,10 @@ pub fn find_or_create_admin_user(
               email,
               now,
             )
-          store.put_admin_user(config.storage, user)
+          use Nil <- result.try(
+            store.put_admin_user(config.storage, user)
+            |> result.replace_error(store.Unavailable),
+          )
           Ok(user)
         }
       }
@@ -1835,8 +1964,12 @@ fn redirect_response(location: String) -> response.Response(mist.ResponseData) {
 /// session cookie gets the `Secure` attribute (see `cookie.defaults`).
 fn public_url_scheme(public_url: String) -> http.Scheme {
   case uri.parse(public_url) {
-    Ok(uri.Uri(scheme: Some("https"), ..)) -> http.Https
-    _ -> http.Http
+    Error(_) -> http.Http
+    Ok(parsed) ->
+      case parsed.scheme {
+        Some("https") -> http.Https
+        Some(_) | None -> http.Http
+      }
   }
 }
 
@@ -1894,13 +2027,11 @@ pub fn tenant_with_secrets_to_json(
 fn tenants_list_response(
   storage: store.Backend,
 ) -> response.Response(mist.ResponseData) {
+  use tenants <- storage_response(store.list_tenants(storage))
   json.object([
     #(
       "tenants",
-      json.preprocessed_array(list.map(
-        store.list_tenants(storage),
-        tenant_info_to_json,
-      )),
+      json.preprocessed_array(list.map(tenants, tenant_info_to_json)),
     ),
   ])
   |> json.to_string
@@ -1919,15 +2050,14 @@ fn tenant_create_response(
 ) -> response.Response(mist.ResponseData) {
   case decode_tenant_name(body) {
     Error(_) -> admin_error("missing_fields", "Required: name", 422)
-    Ok(name) ->
+    Ok(name) -> {
+      use tenant <- storage_response(store.create_tenant(storage, name))
       json.object([
-        #(
-          "tenant",
-          tenant_with_secrets_to_json(store.create_tenant(storage, name)),
-        ),
+        #("tenant", tenant_with_secrets_to_json(tenant)),
       ])
       |> json.to_string
       |> json_response(201)
+    }
   }
 }
 
@@ -1950,7 +2080,9 @@ fn tenant_show_response(
       ])
       |> json.to_string
       |> json_response(200)
-    _, _ -> admin_not_found()
+    Error(store.Unavailable), _ | _, Error(store.Unavailable) ->
+      storage_unavailable()
+    Error(store.NotFound), _ | _, Error(store.NotFound) -> admin_not_found()
   }
 }
 
@@ -1959,12 +2091,13 @@ fn tenant_delete_response(
   id: String,
 ) -> response.Response(mist.ResponseData) {
   case store.tenant_exists(storage, id) {
-    False -> admin_not_found()
-    True -> {
+    Error(Nil) -> storage_unavailable()
+    Ok(False) -> admin_not_found()
+    Ok(True) -> {
       // Deliberately narrow — see `store.unregister_tenant`: this does not
       // cascade to the tenant's documents, matching levee's
       // `unregister_tenant/1`.
-      store.unregister_tenant(storage, id)
+      use Nil <- storage_response(store.unregister_tenant(storage, id))
       json.object([#("message", json.string("Tenant unregistered"))])
       |> json.to_string
       |> json_response(200)
@@ -1992,7 +2125,8 @@ fn tenant_regenerate_secret_response(
     Error(_) -> admin_error("invalid_slot", "Slot must be 1 or 2", 400)
     Ok(slot) ->
       case store.regenerate_tenant_secret(storage, id, slot) {
-        Error(_) -> admin_not_found()
+        Error(store.NotFound) -> admin_not_found()
+        Error(store.Unavailable) -> storage_unavailable()
         Ok(secret) ->
           json.object([#("secret", json.string(secret))])
           |> json.to_string
@@ -2019,8 +2153,11 @@ fn topic(tenant: String, document_id: String) -> String {
   store.topic(tenant, document_id)
 }
 
-@external(erlang, "floodgate_ffi", "now_seconds")
-fn now_seconds() -> Int
+fn now_seconds() -> Int {
+  timestamp.system_time()
+  |> timestamp.to_unix_seconds_and_nanoseconds
+  |> fn(value) { value.0 }
+}
 
 fn read_body(req: request.Request(mist.Connection)) -> String {
   case request.get_header(req, "x-floodgate-restless-body") {
@@ -2089,10 +2226,9 @@ pub const default_port = 3000
 /// levee already honours) over `FLOODGATE_PORT`, which stays available for
 /// running floodgate alongside a levee server on one host.
 pub fn resolve_port(port: String, floodgate_port: String) -> Int {
-  case int.parse(port), int.parse(floodgate_port) {
-    Ok(p), _ -> p
-    _, Ok(p) -> p
-    _, _ -> default_port
+  case int.parse(port) {
+    Ok(port) -> port
+    Error(_) -> int.parse(floodgate_port) |> result.unwrap(default_port)
   }
 }
 
@@ -2102,4 +2238,40 @@ pub fn main() -> Nil {
   let port = resolve_port(getenv("PORT", ""), getenv("FLOODGATE_PORT", ""))
   let assert Ok(Nil) = serve_with_backend(port, storage)
   Nil
+}
+
+fn storage_response(
+  outcome: Result(value, error),
+  next: fn(value) -> response.Response(mist.ResponseData),
+) -> response.Response(mist.ResponseData) {
+  case outcome {
+    Ok(value) -> next(value)
+    Error(_) -> storage_unavailable()
+  }
+}
+
+/// Read an authorized document without starting its actor. Callers must check
+/// document read access before calling this function.
+pub fn document_response(
+  document_session: session.Session,
+  tenant: String,
+  document_id: String,
+) -> response.Response(mist.ResponseData) {
+  case session.exists(document_session, topic(tenant, document_id)) {
+    Error(Nil) -> storage_unavailable()
+    Ok(False) -> not_found()
+    Ok(True) -> {
+      use sequence_number <- storage_response(session.sequence_number(
+        document_session,
+        topic(tenant, document_id),
+      ))
+      json.object([
+        #("id", json.string(document_id)),
+        #("tenantId", json.string(tenant)),
+        #("sequenceNumber", json.int(sequence_number)),
+      ])
+      |> json.to_string
+      |> json_response(200)
+    }
+  }
 }

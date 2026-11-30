@@ -6,6 +6,7 @@
 //// persistence and the tenant/store closure. See Levee ADR-006.
 
 import floodgate/store
+import gleam/dict
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -18,6 +19,11 @@ import silt/rest
 pub type PublicationError {
   StorageUnavailable
   CorruptPublication(reason: String)
+}
+
+pub type ObjectError {
+  InvalidObject
+  ObjectStorageUnavailable
 }
 
 /// Only recovery may use this tenant fallback. Its head must come from the
@@ -34,7 +40,9 @@ pub fn recovery_chain(
     fn(sha) {
       case fetch_commit(storage, topic, sha) {
         Ok(body) -> Ok(body)
-        Error(Nil) -> store.get_object(storage, object_namespace(topic), sha)
+        Error(store.NotFound) ->
+          store.get_object(storage, object_namespace(topic), sha)
+        Error(store.Unavailable) -> Error(store.Unavailable)
       }
     },
     set.new(),
@@ -70,7 +78,8 @@ pub fn adopt_commits(
         Error(CorruptPublication(
           "Document commit differs from publication evidence",
         ))
-      Error(Nil) ->
+      Error(store.Unavailable) -> Error(StorageUnavailable)
+      Error(store.NotFound) ->
         store.put_object(storage, topic, entry.0, entry.1)
         |> result.replace_error(StorageUnavailable)
     }
@@ -81,7 +90,7 @@ fn collect_chain(
   storage: store.Backend,
   topic: String,
   sha: String,
-  fetch_commit: rest.Fetch,
+  fetch_commit: fn(String) -> Result(String, store.ReadError),
   seen: set.Set(String),
   collected: List(#(String, String)),
 ) -> Result(List(#(String, String)), PublicationError) {
@@ -91,7 +100,12 @@ fn collect_chain(
   })
   use body <- result.try(
     fetch_commit(sha)
-    |> result.replace_error(CorruptPublication("Published commit is missing")),
+    |> result.map_error(fn(error) {
+      case error {
+        store.NotFound -> CorruptPublication("Published commit is missing")
+        store.Unavailable -> StorageUnavailable
+      }
+    }),
   )
   use Nil <- result.try(case object.object_id("commits", body) == Ok(sha) {
     True -> Ok(Nil)
@@ -103,7 +117,12 @@ fn collect_chain(
   )
   use tree <- result.try(
     fetch(storage, topic, commit.tree)
-    |> result.replace_error(CorruptPublication("Published root tree is missing")),
+    |> result.map_error(fn(error) {
+      case error {
+        store.NotFound -> CorruptPublication("Published root tree is missing")
+        store.Unavailable -> StorageUnavailable
+      }
+    }),
   )
   use _ <- result.try(
     object.decode_tree(tree)
@@ -133,13 +152,18 @@ pub fn create(
   topic: String,
   kind: String,
   body: String,
-) -> Result(String, Nil) {
-  use sha <- result.try(object.object_id(kind, body))
+) -> Result(String, ObjectError) {
+  use sha <- result.try(
+    object.object_id(kind, body) |> result.replace_error(InvalidObject),
+  )
   let namespace = case kind {
     "commits" -> topic
     _ -> object_namespace(topic)
   }
-  use Nil <- result.try(store.put_object(storage, namespace, sha, body))
+  use Nil <- result.try(
+    store.put_object(storage, namespace, sha, body)
+    |> result.replace_error(ObjectStorageUnavailable),
+  )
   Ok(sha)
 }
 
@@ -151,10 +175,11 @@ pub fn fetch(
   storage: store.Backend,
   topic: String,
   sha: String,
-) -> Result(String, Nil) {
+) -> Result(String, store.ReadError) {
   case store.get_object(storage, object_namespace(topic), sha) {
     Ok(body) -> Ok(body)
-    Error(Nil) -> store.get_object(storage, topic, sha)
+    Error(store.NotFound) -> store.get_object(storage, topic, sha)
+    Error(store.Unavailable) -> Error(store.Unavailable)
   }
 }
 
@@ -162,7 +187,7 @@ pub fn fetch_commit(
   storage: store.Backend,
   topic: String,
   sha: String,
-) -> Result(String, Nil) {
+) -> Result(String, store.ReadError) {
   store.get_object(storage, topic, sha)
 }
 
@@ -171,7 +196,7 @@ pub fn fetch_kind(
   topic: String,
   kind: String,
   sha: String,
-) -> Result(String, Nil) {
+) -> Result(String, store.ReadError) {
   case kind {
     "commits" -> fetch_commit(storage, topic, sha)
     _ -> fetch(storage, topic, sha)
@@ -202,7 +227,7 @@ pub fn get_ref(
   storage: store.Backend,
   tenant: String,
   ref: String,
-) -> Result(String, Nil) {
+) -> Result(String, store.ReadError) {
   store.get_ref(storage, tenant, rest.normalize_ref(ref))
 }
 
@@ -235,7 +260,9 @@ pub fn reconcile_summary_ref(
     Some(#(sha, _)) ->
       case get_ref(storage, tenant, summary_ref(document_id)) {
         Ok(existing) if existing == sha -> Ok(Nil)
-        _ -> publish_summary_ref(storage, tenant, document_id, sha)
+        Ok(_) | Error(store.NotFound) ->
+          publish_summary_ref(storage, tenant, document_id, sha)
+        Error(store.Unavailable) -> Error(Nil)
       }
   }
 }
@@ -251,7 +278,7 @@ pub fn head_document(ref: String) -> Option(String) {
 pub fn list_refs(
   storage: store.Backend,
   tenant: String,
-) -> List(#(String, String)) {
+) -> Result(List(#(String, String)), Nil) {
   store.list_refs(storage, tenant)
 }
 
@@ -268,16 +295,56 @@ pub fn object_response(
   sha: String,
   body: String,
   recursive: Bool,
-) -> Result(json.Json, Nil) {
-  rest.object_response(
-    base_url,
-    tenant,
-    kind,
-    sha,
-    body,
-    recursive,
-    fetcher(storage, topic),
+) -> Result(json.Json, ObjectError) {
+  // Silt's Fetch error is Nil, and its recursive walker treats failed reads
+  // as missing children. Resolve storage first so an outage cannot produce a
+  // successful but incomplete snapshot. Silt still owns the wire encoding.
+  use bodies <- result.try(case kind == "trees" && recursive {
+    True ->
+      cache_trees(storage, topic, body, 64, dict.from_list([#(sha, body)]))
+    False -> Ok(dict.new())
+  })
+  rest.object_response(base_url, tenant, kind, sha, body, recursive, fn(sha) {
+    dict.get(bodies, sha)
+  })
+  |> result.replace_error(InvalidObject)
+}
+
+fn cache_trees(
+  storage: store.Backend,
+  topic: String,
+  body: String,
+  depth: Int,
+  bodies: dict.Dict(String, String),
+) -> Result(dict.Dict(String, String), ObjectError) {
+  use entries <- result.try(
+    object.decode_tree(body) |> result.replace_error(InvalidObject),
   )
+  list.try_fold(entries, bodies, fn(bodies, entry) {
+    case entry.kind == "tree" && depth > 0 {
+      False -> Ok(bodies)
+      True -> {
+        use child <- result.try(case dict.get(bodies, entry.sha) {
+          Ok(body) -> Ok(body)
+          Error(Nil) ->
+            fetch(storage, topic, entry.sha)
+            |> result.map_error(fn(error) {
+              case error {
+                store.NotFound -> InvalidObject
+                store.Unavailable -> ObjectStorageUnavailable
+              }
+            })
+        })
+        cache_trees(
+          storage,
+          topic,
+          child,
+          depth - 1,
+          dict.insert(bodies, entry.sha, child),
+        )
+      }
+    }
+  })
 }
 
 pub fn commit_details_response(
@@ -296,12 +363,42 @@ pub fn commit_history_response(
   topic: String,
   sha: String,
   count: Int,
-) -> List(json.Json) {
-  rest.commit_history_response(base_url, tenant, sha, count, fetch_commit(
-    storage,
-    topic,
-    _,
-  ))
+) -> Result(List(json.Json), PublicationError) {
+  case count > 0 {
+    False -> Ok([])
+    True -> {
+      use body <- result.try(
+        fetch_commit(storage, topic, sha)
+        |> result.map_error(fn(error) {
+          case error {
+            store.NotFound -> CorruptPublication("Commit is missing")
+            store.Unavailable -> StorageUnavailable
+          }
+        }),
+      )
+      use commit <- result.try(
+        object.decode_commit(body)
+        |> result.replace_error(CorruptPublication("Commit is invalid")),
+      )
+      use response <- result.try(
+        rest.commit_details_response(base_url, tenant, sha, body)
+        |> result.replace_error(CorruptPublication("Commit is invalid")),
+      )
+      use parents <- result.try(case commit.parents {
+        [] -> Ok([])
+        [parent, ..] ->
+          commit_history_response(
+            storage,
+            base_url,
+            tenant,
+            topic,
+            parent,
+            count - 1,
+          )
+      })
+      Ok([response, ..parents])
+    }
+  }
 }
 
 /// `None` means the requested SHA is not a published version of this document.
@@ -342,13 +439,6 @@ pub fn ref_response(
   sha: String,
 ) -> json.Json {
   rest.ref_response(base_url, tenant, ref, sha)
-}
-
-/// A `silt.Fetch` closing over this stack's store and tenant, so `silt` can
-/// walk child objects (recursive trees, commit history) without owning
-/// persistence.
-fn fetcher(storage: store.Backend, topic: String) -> rest.Fetch {
-  fn(sha) { fetch(storage, topic, sha) }
 }
 
 fn object_namespace(topic: String) -> String {

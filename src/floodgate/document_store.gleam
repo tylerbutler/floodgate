@@ -28,11 +28,11 @@
 //// mirrors over one DETS file and diverge.
 ////
 //// Resolution does *not* go through that actor. Open tables are published in a
-//// public ETS table (`floodgate/doc_registry`, the same mechanism and the same
+//// public ETS table (`floodgate/document_registry`, the same mechanism and the same
 //// reasoning as topic → document-actor lookup) so a hit is resolved in the
 //// calling process and costs no message hop. Only a miss pays the call.
 ////
-//// If the owner dies, its ETS mirrors die with it and `doc_registry`'s table —
+//// If the owner dies, its ETS mirrors die with it and `document_registry`'s table —
 //// owned by the same process — goes too, so the restarted owner starts from an
 //// empty cache and reopens from DETS. `WriteThrough` means nothing is lost.
 ////
@@ -67,9 +67,10 @@
 //// rather than a sanitise-or-hash conditional. The `t`/`d` prefixes keep an
 //// empty tenant or document id from producing an empty or dotfile name.
 
-import floodgate/doc_registry.{type Registry}
+import floodgate/document_registry.{type Registry}
+import floodgate/safe_call
+import floodgate/store
 import gleam/bit_array
-import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
@@ -98,19 +99,27 @@ const key_summary = "s"
 
 const key_object = "b"
 
-pub type Msg {
+pub type Message {
   /// Open (or return the already-open) table for a document. `create` is False
   /// for reads: opening a shelf table creates its DETS file, so a read of a
   /// document that does not exist would otherwise bring it into existence —
   /// which both breaks `exists` and lets an unauthenticated probe litter the
   /// data directory.
-  Open(topic: String, create: Bool, reply: Subject(Result(Table, Nil)))
+  Open(
+    topic: String,
+    create: Bool,
+    reply: Subject(Result(Table, shelf.ShelfError)),
+  )
   /// Close tables untouched for a full idle window.
   Sweep
 }
 
-pub opaque type DocStore {
-  DocStore(name: process.Name(Msg), registry: Registry(Entry), data_dir: String)
+pub opaque type DocumentStore {
+  DocumentStore(
+    name: process.Name(Message),
+    registry: Registry(Entry),
+    data_directory: String,
+  )
 }
 
 /// What the lookup table holds: the open table and when it was last used.
@@ -127,7 +136,7 @@ pub type Entry =
 fn max_open_documents() -> Int {
   case int.parse(getenv("FLOODGATE_MAX_OPEN_DOCUMENTS", "")) {
     Ok(value) if value >= 0 -> value
-    _ -> 1024
+    Ok(_) | Error(_) -> 1024
   }
 }
 
@@ -138,7 +147,7 @@ fn max_open_documents() -> Int {
 fn idle_document_ms() -> Int {
   case int.parse(getenv("FLOODGATE_DOC_IDLE_MS", "")) {
     Ok(value) if value >= 0 -> value
-    _ -> 300_000
+    Ok(_) | Error(_) -> 300_000
   }
 }
 
@@ -146,30 +155,37 @@ fn idle_document_ms() -> Int {
 /// started here — `supervise` adds it to the runtime's supervision tree, and
 /// every accessor resolves the name at call time, so a restart is invisible to
 /// holders of this value.
-pub fn new(data_dir: String) -> DocStore {
+pub fn new(data_directory: String) -> DocumentStore {
   let name = process.new_name("floodgate_doc_store")
-  DocStore(name:, registry: doc_registry.from_name(name), data_dir:)
+  DocumentStore(
+    name:,
+    registry: document_registry.from_name(name),
+    data_directory:,
+  )
 }
 
 pub fn supervise(
   builder: static_supervisor.Builder,
-  docs: DocStore,
+  document_store: DocumentStore,
 ) -> static_supervisor.Builder {
-  static_supervisor.add(builder, child_spec(docs))
+  static_supervisor.add(builder, child_spec(document_store))
 }
 
 /// A document store with its owner started eagerly and unsupervised, for tests
 /// and embedding. A runtime should use `new` + `supervise` instead, the same
 /// split `memory_store.new`/`memory_store.supervised` makes and for the same
 /// reason: an unsupervised owner that dies leaves every open call timing out.
-pub fn started(data_dir: String) -> DocStore {
-  let docs = new(data_dir)
-  let assert Ok(_) = start(docs)
-  docs
+pub fn started(
+  data_directory: String,
+) -> Result(DocumentStore, actor.StartError) {
+  let document_store = new(data_directory)
+  start(document_store) |> result.map(fn(_) { document_store })
 }
 
-fn child_spec(docs: DocStore) -> supervision.ChildSpecification(Subject(Msg)) {
-  supervision.worker(fn() { start(docs) })
+fn child_spec(
+  document_store: DocumentStore,
+) -> supervision.ChildSpecification(Subject(Message)) {
+  supervision.worker(fn() { start(document_store) })
 }
 
 /// Everything the owner knows: the store, the tables it has opened, and the
@@ -181,7 +197,7 @@ fn child_spec(docs: DocStore) -> supervision.ChildSpecification(Subject(Msg)) {
 /// are what update them.
 type OwnerState {
   OwnerState(
-    docs: DocStore,
+    document_store: DocumentStore,
     open: Dict(String, Table),
     idle_ms: Int,
     max_open: Int,
@@ -189,19 +205,19 @@ type OwnerState {
 }
 
 fn start(
-  docs: DocStore,
-) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
+  document_store: DocumentStore,
+) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   // Read once, at start: the sweep cadence and the window it enforces must
   // agree, and re-reading per sweep would let them disagree.
   let idle_ms = idle_document_ms()
   actor.new_with_initialiser(1000, fn(self) {
     // Both the cache table and every table it will hold belong to this process,
     // so they share its lifetime — see the module doc.
-    doc_registry.open(docs.registry)
-    ensure_dir(docs.data_dir)
+    document_registry.open(document_store.registry)
+    use Nil <- result.try(ensure_directory(document_store.data_directory))
     schedule_sweep(self, idle_ms)
     actor.initialised(OwnerState(
-      docs:,
+      document_store:,
       open: dict.new(),
       idle_ms:,
       max_open: max_open_documents(),
@@ -210,7 +226,7 @@ fn start(
     |> Ok
   })
   |> actor.on_message(handle)
-  |> actor.named(docs.name)
+  |> actor.named(document_store.name)
   |> actor.start
 }
 
@@ -218,7 +234,7 @@ fn start(
 /// windows after its last use — the same relationship `session.schedule_sweep`
 /// uses, and the same one beryl uses between its heartbeat timeout and check
 /// interval.
-fn schedule_sweep(self: Subject(Msg), idle_ms: Int) -> Nil {
+fn schedule_sweep(self: Subject(Message), idle_ms: Int) -> Nil {
   case idle_ms {
     0 -> Nil
     _ -> {
@@ -228,25 +244,31 @@ fn schedule_sweep(self: Subject(Msg), idle_ms: Int) -> Nil {
   }
 }
 
-fn handle(state: OwnerState, message: Msg) -> actor.Next(OwnerState, Msg) {
+fn handle(
+  state: OwnerState,
+  message: Message,
+) -> actor.Next(OwnerState, Message) {
   case message {
     Open(topic, create, reply) -> {
       // Re-check under serialization: another caller may have opened this
       // document while the message sat in the mailbox.
-      case doc_registry.lookup(state.docs.registry, topic) {
+      case document_registry.lookup(state.document_store.registry, topic) {
         Ok(#(table, _last_used)) -> {
           process.send(reply, Ok(table))
           actor.continue(state)
         }
         Error(Nil) -> {
           let state = enforce_max_open(state)
-          case open_table(state.docs.data_dir, topic, create) {
-            Error(Nil) -> {
-              process.send(reply, Error(Nil))
+          case open_table(state.document_store.data_directory, topic, create) {
+            Error(error) -> {
+              process.send(reply, Error(error))
               actor.continue(state)
             }
             Ok(table) -> {
-              doc_registry.insert(state.docs.registry, topic, #(table, now_ms()))
+              document_registry.insert(state.document_store.registry, topic, #(
+                table,
+                now_ms(),
+              ))
               process.send(reply, Ok(table))
               actor.continue(
                 OwnerState(..state, open: dict.insert(state.open, topic, table)),
@@ -267,7 +289,10 @@ fn handle(state: OwnerState, message: Msg) -> actor.Next(OwnerState, Msg) {
             }),
           ),
         )
-      schedule_sweep(process.named_subject(state.docs.name), state.idle_ms)
+      schedule_sweep(
+        process.named_subject(state.document_store.name),
+        state.idle_ms,
+      )
       actor.continue(state)
     }
   }
@@ -299,7 +324,7 @@ fn enforce_max_open(state: OwnerState) -> OwnerState {
 /// When a document was last touched, or `0` if its row has gone — which means
 /// it is not in use, so treating it as maximally stale is right.
 fn last_used(state: OwnerState, topic: String) -> Int {
-  case doc_registry.lookup(state.docs.registry, topic) {
+  case document_registry.lookup(state.document_store.registry, topic) {
     Ok(#(_table, last_used)) -> last_used
     Error(Nil) -> 0
   }
@@ -311,7 +336,7 @@ fn last_used(state: OwnerState, topic: String) -> Int {
 /// answers `TableClosed` and `with_table` retries.
 fn close_all(state: OwnerState, topics: List(String)) -> OwnerState {
   list.fold(topics, state, fn(state, topic) {
-    doc_registry.delete(state.docs.registry, topic)
+    document_registry.delete(state.document_store.registry, topic)
     case dict.get(state.open, topic) {
       Error(Nil) -> state
       Ok(table) -> {
@@ -331,18 +356,27 @@ fn close_all(state: OwnerState, topics: List(String)) -> OwnerState {
 /// blob pays that once, on a cold open.
 ///
 /// `create` is False for reads; see `Open`.
-fn open(docs: DocStore, topic: String, create: Bool) -> Result(Table, Nil) {
-  case doc_registry.lookup(docs.registry, topic) {
+fn open(
+  document_store: DocumentStore,
+  topic: String,
+  create: Bool,
+) -> Result(Table, shelf.ShelfError) {
+  case document_registry.lookup(document_store.registry, topic) {
     Ok(#(table, _last_used)) -> {
-      doc_registry.insert(docs.registry, topic, #(table, now_ms()))
+      document_registry.insert(document_store.registry, topic, #(
+        table,
+        now_ms(),
+      ))
       Ok(table)
     }
     Error(Nil) ->
-      process.call(process.named_subject(docs.name), 10_000, Open(
+      safe_call.call(process.named_subject(document_store.name), 10_000, Open(
         topic,
         create,
         _,
       ))
+      |> result.replace_error(shelf.ErlangError("Document store call failed"))
+      |> result.flatten
   }
 }
 
@@ -354,49 +388,61 @@ fn open(docs: DocStore, topic: String, create: Bool) -> Result(Table, Nil) {
 /// reports a closed table as `TableClosed` rather than crashing the caller,
 /// which is what makes retrying possible instead of guarding with a lock.
 fn with_table(
-  docs: DocStore,
-  topic: String,
-  create: Bool,
-  operation: fn(Table) -> Result(a, shelf.ShelfError),
-) -> Result(a, Nil) {
-  case attempt(docs, topic, create, operation) {
-    Ok(value) -> Ok(value)
-    Error(shelf.TableClosed) -> {
-      doc_registry.delete(docs.registry, topic)
-      attempt(docs, topic, create, operation) |> result.replace_error(Nil)
-    }
-    Error(_) -> Error(Nil)
-  }
-}
-
-fn attempt(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   create: Bool,
   operation: fn(Table) -> Result(a, shelf.ShelfError),
 ) -> Result(a, shelf.ShelfError) {
-  case open(docs, topic, create) {
+  case attempt(document_store, topic, create, operation) {
+    Ok(value) -> Ok(value)
+    Error(shelf.TableClosed) -> {
+      document_registry.delete(document_store.registry, topic)
+      attempt(document_store, topic, create, operation)
+    }
+    Error(error) -> Error(error)
+  }
+}
+
+fn attempt(
+  document_store: DocumentStore,
+  topic: String,
+  create: Bool,
+  operation: fn(Table) -> Result(a, shelf.ShelfError),
+) -> Result(a, shelf.ShelfError) {
+  case open(document_store, topic, create) {
     Ok(table) -> operation(table)
-    Error(Nil) -> Error(shelf.NotFound)
+    Error(error) -> Error(error)
   }
 }
 
 fn open_table(
-  data_dir: String,
+  data_directory: String,
   topic: String,
   create: Bool,
-) -> Result(Table, Nil) {
-  let #(dir, file) = document_path(topic)
-  use <- bool.guard(
-    when: !create && !file_exists(data_dir <> "/" <> dir <> "/" <> file),
-    return: Error(Nil),
+) -> Result(Table, shelf.ShelfError) {
+  let #(directory, file) = document_path(topic)
+  use Nil <- result.try(case create {
+    True -> Ok(Nil)
+    False -> {
+      use exists <- result.try(
+        file_exists(data_directory <> "/" <> directory <> "/" <> file)
+        |> result.replace_error(shelf.FileError("Cannot inspect document file")),
+      )
+      case exists {
+        True -> Ok(Nil)
+        False -> Error(shelf.NotFound)
+      }
+    }
+  })
+  use Nil <- result.try(
+    ensure_directory(data_directory <> "/" <> directory)
+    |> result.map_error(shelf.FileError),
   )
-  ensure_dir(data_dir <> "/" <> dir)
   let config =
     shelf.config(
       name: "floodgate_document",
-      path: dir <> "/" <> file,
-      base_directory: data_dir,
+      path: directory <> "/" <> file,
+      base_directory: data_directory,
     )
     |> shelf.write_mode(mode: shelf.WriteThrough)
   // Deliberately not `let assert`: the topic is derived from a client-supplied
@@ -405,9 +451,9 @@ fn open_table(
   // reaching here means a disk-level problem worth logging.
   case set.open_config(config: config, key: entry_key(), value: decode.string) {
     Ok(table) -> Ok(make_table_public(table))
-    Error(_) -> {
-      log_open_failure(topic, dir <> "/" <> file)
-      Error(Nil)
+    Error(error) -> {
+      log_open_failure(topic, directory <> "/" <> file)
+      Error(error)
     }
   }
 }
@@ -432,12 +478,17 @@ fn hex(value: String) -> String {
 
 /// Whether any data file exists, without opening it. A file containing only
 /// staged commits does not imply that the document has been created.
-pub fn exists(docs: DocStore, topic: String) -> Bool {
-  case doc_registry.lookup(docs.registry, topic) {
-    Ok(_) -> True
+pub fn exists(
+  document_store: DocumentStore,
+  topic: String,
+) -> Result(Bool, Nil) {
+  case document_registry.lookup(document_store.registry, topic) {
+    Ok(_) -> Ok(True)
     Error(Nil) -> {
-      let #(dir, file) = document_path(topic)
-      file_exists(docs.data_dir <> "/" <> dir <> "/" <> file)
+      let #(directory, file) = document_path(topic)
+      file_exists(
+        document_store.data_directory <> "/" <> directory <> "/" <> file,
+      )
     }
   }
 }
@@ -446,25 +497,40 @@ pub fn exists(docs: DocStore, topic: String) -> Bool {
 /// table, so it costs no process call. Exists so eviction is observable — a
 /// test that only reads data back cannot tell a table that was closed and
 /// reopened from one that was never closed.
-pub fn open_count(docs: DocStore) -> Int {
-  doc_registry.size(docs.registry)
+pub fn open_count(document_store: DocumentStore) -> Int {
+  document_registry.size(document_store.registry)
 }
 
-pub fn put_marker(docs: DocStore, topic: String) -> Result(Nil, Nil) {
-  put(docs, topic, #(key_marker, ""), topic)
+pub fn put_marker(
+  document_store: DocumentStore,
+  topic: String,
+) -> Result(Nil, Nil) {
+  put(document_store, topic, #(key_marker, ""), topic)
 }
 
-pub fn has_marker(docs: DocStore, topic: String) -> Bool {
-  get(docs, topic, #(key_marker, "")) |> result.is_ok
+pub fn has_marker(
+  document_store: DocumentStore,
+  topic: String,
+) -> Result(Bool, Nil) {
+  case get(document_store, topic, #(key_marker, "")) {
+    Ok(_) -> Ok(True)
+    Error(store.NotFound) -> Ok(False)
+    Error(store.Unavailable) -> Error(Nil)
+  }
 }
 
 pub fn put_op(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   sequence_number: Int,
   contents: String,
 ) -> Result(Nil, Nil) {
-  put(docs, topic, #(key_op, int.to_string(sequence_number)), contents)
+  put(
+    document_store,
+    topic,
+    #(key_op, int.to_string(sequence_number)),
+    contents,
+  )
 }
 
 /// Every op for a document, unordered — `store.get_ops` sorts.
@@ -473,89 +539,116 @@ pub fn put_op(
 /// the document's objects too, but only their keys: a value is copied out only
 /// for the entries this keeps, so a large summary blob is not materialised
 /// here.
-pub fn get_ops(docs: DocStore, topic: String) -> List(#(Int, String)) {
-  with_table(docs, topic, False, fn(table) {
-    use entries <- result.map(set.to_list(from: table))
-    list.filter_map(entries, fn(entry) {
+pub fn get_ops(
+  document_store: DocumentStore,
+  topic: String,
+) -> Result(List(#(Int, String)), Nil) {
+  with_table(document_store, topic, False, fn(table) {
+    use entries <- result.try(set.to_list(from: table))
+    list.try_fold(entries, [], fn(ops, entry) {
       let #(#(tag, parameter), contents) = entry
-      case tag == key_op, int.parse(parameter) {
-        True, Ok(sequence_number) -> Ok(#(sequence_number, contents))
-        _, _ -> Error(Nil)
+      case tag == key_op {
+        False -> Ok(ops)
+        True ->
+          int.parse(parameter)
+          |> result.map(fn(sequence_number) {
+            [#(sequence_number, contents), ..ops]
+          })
+          |> result.replace_error(shelf.ErlangError(
+            "Stored operation has an invalid sequence number",
+          ))
       }
     })
   })
-  |> result.unwrap([])
+  |> fn(value) {
+    case value {
+      Ok(ops) -> Ok(ops)
+      Error(shelf.NotFound) -> Ok([])
+      Error(_) -> Error(Nil)
+    }
+  }
 }
 
 pub fn put_summary(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   handle: String,
   sequence_number: Int,
 ) -> Result(Nil, Nil) {
   put(
-    docs,
+    document_store,
     topic,
     #(key_summary, ""),
     int.to_string(sequence_number) <> ":" <> handle,
   )
 }
 
-/// `#(handle, sequence_number)`, or `Error(Nil)` when the document has never
-/// been summarized (or the stored pointer cannot be parsed) — the same "no
-/// summary" answer every backend gives.
+/// `NotFound` means the document has never been summarized. A malformed
+/// stored pointer is unavailable storage, not an absent summary.
 pub fn get_summary(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
-) -> Result(#(String, Int), Nil) {
-  case get(docs, topic, #(key_summary, "")) {
-    Error(Nil) -> Error(Nil)
-    Ok(stored) ->
-      case string.split_once(stored, ":") {
-        Ok(#(sequence_number, handle)) ->
-          case int.parse(sequence_number) {
-            Ok(sequence_number) -> Ok(#(handle, sequence_number))
-            Error(Nil) -> Error(Nil)
-          }
-        Error(Nil) -> Error(Nil)
-      }
-  }
+) -> Result(#(String, Int), store.ReadError) {
+  use stored <- result.try(get(document_store, topic, #(key_summary, "")))
+  use #(sequence_number, handle) <- result.try(
+    string.split_once(stored, ":") |> result.replace_error(store.Unavailable),
+  )
+  int.parse(sequence_number)
+  |> result.map(fn(sequence_number) { #(handle, sequence_number) })
+  |> result.replace_error(store.Unavailable)
 }
 
 pub fn put_object(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   sha: String,
   body: String,
 ) -> Result(Nil, Nil) {
-  put(docs, topic, #(key_object, sha), body)
+  put(document_store, topic, #(key_object, sha), body)
 }
 
 pub fn get_object(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   sha: String,
-) -> Result(String, Nil) {
-  get(docs, topic, #(key_object, sha))
+) -> Result(String, store.ReadError) {
+  get(document_store, topic, #(key_object, sha))
 }
 
 fn put(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   key: #(String, String),
   value: String,
 ) -> Result(Nil, Nil) {
-  with_table(docs, topic, True, fn(table) {
+  with_table(document_store, topic, True, fn(table) {
     set.insert(into: table, key: key, value: value)
   })
+  |> result.replace_error(Nil)
 }
 
 fn get(
-  docs: DocStore,
+  document_store: DocumentStore,
   topic: String,
   key: #(String, String),
-) -> Result(String, Nil) {
-  with_table(docs, topic, False, fn(table) { set.lookup(from: table, key: key) })
+) -> Result(String, store.ReadError) {
+  with_table(document_store, topic, False, fn(table) {
+    set.lookup(from: table, key: key)
+  })
+  |> result.map_error(fn(error) {
+    case error {
+      shelf.NotFound -> store.NotFound
+      shelf.KeyAlreadyPresent
+      | shelf.TableClosed
+      | shelf.NotOwner
+      | shelf.FileError(_)
+      | shelf.NameConflict
+      | shelf.InvalidPath(_)
+      | shelf.FileSizeLimitExceeded
+      | shelf.TypeMismatch(_)
+      | shelf.ErlangError(_) -> store.Unavailable
+    }
+  })
 }
 
 fn entry_key() -> decode.Decoder(#(String, String)) {
@@ -573,10 +666,10 @@ fn getenv(name: String, default: String) -> String
 fn now_ms() -> Int
 
 @external(erlang, "floodgate_shelf_ffi", "ensure_dir")
-fn ensure_dir(dir: String) -> Nil
+fn ensure_directory(directory: String) -> Result(Nil, String)
 
 @external(erlang, "floodgate_shelf_ffi", "file_exists")
-fn file_exists(path: String) -> Bool
+fn file_exists(path: String) -> Result(Bool, Nil)
 
 @external(erlang, "floodgate_shelf_ffi", "log_open_failure")
 fn log_open_failure(topic: String, path: String) -> Nil

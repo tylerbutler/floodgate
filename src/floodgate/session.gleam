@@ -1,6 +1,6 @@
 //// Per-document session registry — shared sequencing + op history across all
 //// sockets on a `document:*` topic (beryl assigns are per-socket). Analogue of
-//// levee's Elixir Session GenServer: SN assignment + delta catch-up history.
+//// levee's Elixir Session GenServer: sequence number assignment + delta catch-up history.
 ////
 //// There is **one actor per document**, not one for all of them. Previously a
 //// single actor sequenced every document through one mailbox, which made it
@@ -13,18 +13,15 @@
 ////
 //// Three collaborators, all private to this module's public API:
 ////
-//// - **`floodgate/doc_state`** — the `Doc` record and the storage-only logic
+//// - **`floodgate/document_state`** — the `Document` record and the storage-only logic
 ////   that rebuilds it. Shared by the actor and by the read-only fallback below.
-//// - **`floodgate/doc_registry`** — topic → actor, in ETS. Read directly by the
+//// - **`floodgate/document_registry`** — topic → actor, in ETS. Read directly by the
 ////   calling process, so resolving a document costs no message hop.
-//// - **the owner actor** (`OwnerMsg`) — starts document actors and inserts their
+//// - **the owner actor** (`OwnerMessage`) — starts document actors and inserts their
 ////   rows. Serialized, so get-or-start is atomic. It sits on the cold path only.
 ////
-//// Everything in the public API still takes `(Session, topic, ...)` exactly as
-//// before, so no caller changed. The document actor's `Msg` also kept its
-//// `topic` field even though each actor now serves one topic: the handlers use
-//// it directly as the storage key, and keeping it meant the sequencing logic
-//// moved across unmodified.
+//// Recoverable startup, storage, and remote-call failures return `Result`.
+//// The document actor retains its `topic` field as the durable storage key.
 ////
 //// Read-only operations never *start* a document actor, and most involve no
 //// process at all. `since` and `summary` read storage directly; `exists`,
@@ -38,11 +35,12 @@
 //// it acks (`2e59238`) and both backends' writes are synchronous. Reverse either
 //// and a caller could be told an op was assigned, then fail to read it back.
 
-import exception
-import floodgate/doc_registry
-import floodgate/doc_state.{type Doc, Doc}
+import floodgate/document_registry
+import floodgate/document_state.{type Document, Document}
 import floodgate/git
+import floodgate/initial_summary
 import floodgate/memory_store
+import floodgate/safe_call
 import floodgate/store
 import gleam/dict
 import gleam/dynamic/decode
@@ -57,6 +55,7 @@ import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
 import gleam/string
+import gleam/time/timestamp
 import spillway/sequencing
 
 /// A handle onto a document session.
@@ -68,19 +67,19 @@ import spillway/sequencing
 /// service down permanently rather than for the length of a restart.
 ///
 /// The same name doubles as the ETS table name for the document registry; see
-/// `doc_registry.from_name` for why that is the right atom to reuse.
+/// `document_registry.from_name` for why that is the right atom to reuse.
 pub opaque type Session {
-  Session(name: process.Name(OwnerMsg), storage: store.Backend)
+  Session(name: process.Name(OwnerMessage), storage: store.Backend)
 }
 
 /// Resolve the current registry owner. Called per request rather than cached, so
 /// the handle survives a restart.
-fn owner_subject(session: Session) -> Subject(OwnerMsg) {
+fn owner_subject(session: Session) -> Subject(OwnerMessage) {
   process.named_subject(session.name)
 }
 
-fn registry(session: Session) -> doc_registry.Registry(Subject(Msg)) {
-  doc_registry.from_name(session.name)
+fn registry(session: Session) -> document_registry.Registry(Subject(Message)) {
+  document_registry.from_name(session.name)
 }
 
 /// How a client asked to connect. Writers join the sequencing quorum with a
@@ -99,12 +98,12 @@ pub fn mode_to_string(mode: Mode) -> String {
   }
 }
 
-pub type Msg {
+pub type Message {
   Create(topic: String, reply: Subject(Bool))
   CreateInitialized(
     topic: String,
-    build: fn() -> Result(Option(#(String, Int)), Nil),
-    reply: Subject(CreateInitializedResult),
+    build: fn() -> Result(Option(#(String, Int)), initial_summary.PersistError),
+    reply: Subject(Result(CreateInitializedResult, Nil)),
   )
   Connect(
     topic: String,
@@ -140,24 +139,24 @@ pub type Msg {
   Submit(
     topic: String,
     client_id: String,
-    csn: Int,
-    rsn: Int,
+    client_sequence_number: Int,
+    reference_sequence_number: Int,
     contents: String,
     reply: Subject(SubmitResult),
   )
   SubmitMessage(
     topic: String,
     client_id: String,
-    csn: Int,
-    rsn: Int,
+    client_sequence_number: Int,
+    reference_sequence_number: Int,
     build: fn(Int, Int) -> String,
     reply: Subject(SubmitMessageResult),
   )
   SubmitSummary(
     topic: String,
     client_id: String,
-    csn: Int,
-    rsn: Int,
+    client_sequence_number: Int,
+    reference_sequence_number: Int,
     contents: String,
     response_contents: String,
     handle: Option(String),
@@ -166,8 +165,8 @@ pub type Msg {
   SubmitSummaryMessages(
     topic: String,
     client_id: String,
-    csn: Int,
-    rsn: Int,
+    client_sequence_number: Int,
+    reference_sequence_number: Int,
     build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
       #(String, String, Option(String)),
     reply: Subject(SubmitSummaryMessagesResult),
@@ -176,8 +175,18 @@ pub type Msg {
   Roster(topic: String, reply: Subject(List(#(String, String))))
   Exists(topic: String, reply: Subject(Bool))
   SequenceNumber(topic: String, reply: Subject(Int))
-  InitializeSummary(topic: String, handle: String, sn: Int, reply: Subject(Nil))
-  SetSummary(topic: String, handle: String, sn: Int, reply: Subject(Nil))
+  InitializeSummary(
+    topic: String,
+    handle: String,
+    sequence_number: Int,
+    reply: Subject(Nil),
+  )
+  SetSummary(
+    topic: String,
+    handle: String,
+    sequence_number: Int,
+    reply: Subject(Nil),
+  )
   PublishedSummary(
     reply: Subject(Result(Option(#(String, Int)), git.PublicationError)),
   )
@@ -189,7 +198,11 @@ pub type Msg {
     own_head: Bool,
     reply: Subject(RefWriteResult),
   )
-  UpdateClientRsn(topic: String, client_id: String, rsn: Int)
+  UpdateClientReferenceSequenceNumber(
+    topic: String,
+    client_id: String,
+    reference_sequence_number: Int,
+  )
   /// Self-scheduled: stop if nobody is connected and nothing has touched this
   /// document within the idle window. See `idle`.
   Sweep
@@ -197,22 +210,22 @@ pub type Msg {
 
 /// Messages to the registry owner. Only ever sent on the cold path — an
 /// established document is resolved straight from ETS.
-pub opaque type OwnerMsg {
-  EnsureStarted(topic: String, reply: Subject(Result(Subject(Msg), Nil)))
+pub opaque type OwnerMessage {
+  EnsureStarted(topic: String, reply: Subject(Result(Subject(Message), Nil)))
   ChildDown(process.Down)
 }
 
 /// What a document actor needs to run: its topic, the shared storage backend,
 /// the registry it must remove itself from on shutdown, and the idle window.
-type DocArgument =
-  #(String, store.Backend, doc_registry.Registry(Subject(Msg)), Int)
+type DocumentArgument =
+  #(String, store.Backend, document_registry.Registry(Subject(Message)), Int)
 
-type DocFactory =
-  process.Name(factory_supervisor.Message(DocArgument, Subject(Msg)))
+type DocumentFactory =
+  process.Name(factory_supervisor.Message(DocumentArgument, Subject(Message)))
 
 pub type SubmitResult {
-  Assigned(sn: Int, msn: Int)
-  Rejected(current_sn: Int)
+  Assigned(sequence_number: Int, minimum_sequence_number: Int)
+  Rejected(current_sequence_number: Int)
 }
 
 pub type CreateInitializedResult {
@@ -222,12 +235,21 @@ pub type CreateInitializedResult {
 }
 
 pub type SubmitMessageResult {
-  MessageAssigned(sn: Int, msn: Int, message: String)
-  MessageRejected(current_sn: Int)
+  MessageAssigned(
+    sequence_number: Int,
+    minimum_sequence_number: Int,
+    message: String,
+  )
+  MessageRejected(current_sequence_number: Int)
 }
 
 pub type JoinResult {
-  Joined(existing: Bool, sn: Int, msn: Int, message: String)
+  Joined(
+    existing: Bool,
+    sequence_number: Int,
+    minimum_sequence_number: Int,
+    message: String,
+  )
 }
 
 /// How the session admitted the connecting client. A writer's join is
@@ -253,12 +275,16 @@ pub type ConnectionResult {
 }
 
 pub type LeaveResult {
-  Left(sn: Int, msn: Int, message: String)
+  Left(sequence_number: Int, minimum_sequence_number: Int, message: String)
 }
 
 pub type SubmitSummaryResult {
-  SummaryAssigned(summary_sn: Int, response_sn: Int, msn: Int)
-  SummaryRejected(current_sn: Int)
+  SummaryAssigned(
+    summary_sequence_number: Int,
+    response_sequence_number: Int,
+    minimum_sequence_number: Int,
+  )
+  SummaryRejected(current_sequence_number: Int)
 }
 
 pub type RefWriteResult {
@@ -270,27 +296,31 @@ pub type RefWriteResult {
 
 pub type SubmitSummaryMessagesResult {
   SummaryMessagesAssigned(
-    summary_sn: Int,
-    response_sn: Int,
-    msn: Int,
+    summary_sequence_number: Int,
+    response_sequence_number: Int,
+    minimum_sequence_number: Int,
     summary_message: String,
     response_message: String,
   )
-  SummaryMessagesRejected(current_sn: Int)
+  SummaryMessagesRejected(current_sequence_number: Int)
 }
 
 /// A document actor's state. `None` means nothing is cached yet, which is the
-/// exact analogue of a topic being absent from the old single actor's `docs`
+/// exact analogue of a topic being absent from the old single actor's document
 /// dict — including for the `existing` flag, which must distinguish "we have
 /// this in memory" from "storage has it".
-type DocState {
+type DocumentState {
   /// Replaying the full durable log is needed only before the first connection
-  /// handled by this actor. Other messages may populate `doc` first.
-  DocState(self: Subject(Msg), doc: Option(Doc), membership_reconciled: Bool)
+  /// handled by this actor. Other messages may populate `document` first.
+  DocumentState(
+    self: Subject(Message),
+    document: Option(Document),
+    membership_reconciled: Bool,
+  )
 }
 
 /// Allocate a fresh name for a session's registry owner.
-pub fn new_name() -> process.Name(OwnerMsg) {
+pub fn new_name() -> process.Name(OwnerMessage) {
   process.new_name("floodgate_session")
 }
 
@@ -298,7 +328,7 @@ pub fn new_name() -> process.Name(OwnerMsg) {
 /// yet — this is what lets the handle be built before the supervisor starts the
 /// actor, and stay valid across restarts.
 pub fn from_name(
-  name: process.Name(OwnerMsg),
+  name: process.Name(OwnerMessage),
   storage: store.Backend,
 ) -> Session {
   Session(name, storage)
@@ -309,12 +339,15 @@ pub fn from_name(
 /// `store.open` is a no-op for both backends. Their lifecycle is started before
 /// this actor by `store.supervise`, so a session restart cannot disturb it.
 fn start_owner(
-  name: process.Name(OwnerMsg),
+  name: process.Name(OwnerMessage),
   storage: store.Backend,
-  factory: DocFactory,
-) -> Result(actor.Started(Subject(OwnerMsg)), actor.StartError) {
-  store.open(storage)
-  let registry = doc_registry.from_name(name)
+  factory: DocumentFactory,
+) -> Result(actor.Started(Subject(OwnerMessage)), actor.StartError) {
+  use Nil <- result.try(
+    store.open(storage)
+    |> result.map_error(fn(_) { actor.InitFailed("Storage is unavailable") }),
+  )
+  let registry = document_registry.from_name(name)
   // Read once, at start, and passed to every document actor: the sweep cadence
   // and the window it enforces must agree, and re-reading per sweep would let
   // them disagree.
@@ -323,7 +356,7 @@ fn start_owner(
     // The table belongs to this process, so it dies with it. That is what the
     // RestForOne pairing in `child_spec` is for: the factory restarts after the
     // owner, taking every now-unreachable document actor down with it.
-    doc_registry.open(registry)
+    document_registry.open(registry)
     let selector =
       process.new_selector()
       |> process.select(self)
@@ -347,20 +380,20 @@ fn start_owner(
 /// Documents with no connected clients are dropped after roughly this long,
 /// overridable via FLOODGATE_DOC_IDLE_MS; `0` disables eviction.
 ///
-/// Without it `docs` only ever grew: a server that had seen a million documents
-/// held a million `Doc`s, each with up to `max_history_size` ops, whether or not
+/// Without it the cache only ever grew: a server that had seen a million documents
+/// held a million `Document`s, each with up to `max_history_size` ops, whether or not
 /// anyone was still using them.
 fn idle_document_ms() -> Int {
   case int.parse(getenv("FLOODGATE_DOC_IDLE_MS", "")) {
     Ok(value) if value >= 0 -> value
-    _ -> 300_000
+    Ok(_) | Error(_) -> 300_000
   }
 }
 
 /// Sweeps run at half the idle window, so a document is dropped between one and
 /// two windows after its last use — the same relationship beryl uses between its
 /// heartbeat timeout and its check interval.
-fn schedule_sweep(self: Subject(Msg), idle_ms: Int) -> Nil {
+fn schedule_sweep(self: Subject(Message), idle_ms: Int) -> Nil {
   case idle_ms {
     0 -> Nil
     _ -> {
@@ -373,16 +406,16 @@ fn schedule_sweep(self: Subject(Msg), idle_ms: Int) -> Nil {
 /// Whether this document actor should stop: nothing cached, or nobody connected
 /// and untouched for a full idle window.
 ///
-/// Safe because stopping is only a cache drop — `doc_state.rehydrate` rebuilds
+/// Safe because stopping is only a cache drop — `document_state.rehydrate` rebuilds
 /// sequence state and summary from storage when the document is next touched,
 /// and the condition guarantees there are no `client_states` or roster entries
 /// to lose. It is the same code path a crash already exercises.
-fn idle(state: DocState, idle_ms: Int) -> Bool {
-  case state.doc {
+fn idle(state: DocumentState, idle_ms: Int) -> Bool {
+  case state.document {
     None -> True
     Some(document) ->
       dict.is_empty(document.presence)
-      && document.last_touched_ms <= doc_state.now_ms() - idle_ms
+      && document.last_touched_ms <= document_state.now_ms() - idle_ms
   }
 }
 
@@ -400,7 +433,7 @@ fn idle(state: DocState, idle_ms: Int) -> Bool {
 /// as an unknown client until they rejoin — the same contract levee has when its
 /// per-document session restarts.
 pub fn child_spec(
-  name: process.Name(OwnerMsg),
+  name: process.Name(OwnerMessage),
   storage: store.Backend,
 ) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
   // Allocated here rather than by the caller because it is created once per
@@ -415,7 +448,7 @@ pub fn child_spec(
   |> static_supervisor.supervised
 }
 
-fn new_factory_name() -> DocFactory {
+fn new_factory_name() -> DocumentFactory {
   process.new_name("floodgate_documents")
 }
 
@@ -427,9 +460,9 @@ fn new_factory_name() -> DocFactory {
 /// that rehydrates from storage, which is exactly the documented restart
 /// contract, now scoped to one document.
 fn document_factory(
-  factory: DocFactory,
+  factory: DocumentFactory,
 ) -> supervision.ChildSpecification(
-  factory_supervisor.Supervisor(DocArgument, Subject(Msg)),
+  factory_supervisor.Supervisor(DocumentArgument, Subject(Message)),
 ) {
   factory_supervisor.worker_child(start_document)
   |> factory_supervisor.restart_strategy(supervision.Temporary)
@@ -439,23 +472,31 @@ fn document_factory(
 
 /// Start an *unsupervised* session over a fresh, ephemeral in-memory backend.
 /// For tests; a runtime should supervise via `child_spec`.
-pub fn start() -> Session {
-  start_with_backend(memory_store.new())
+pub fn start() -> Result(Session, actor.StartError) {
+  use storage <- result.try(memory_store.new())
+  start_with_backend(storage)
 }
 
 /// Start an *unsupervised* session over the supplied backend. For tests; a
 /// runtime should supervise via `child_spec`.
-pub fn start_with_backend(storage: store.Backend) -> Session {
+pub fn start_with_backend(
+  storage: store.Backend,
+) -> Result(Session, actor.StartError) {
+  use Nil <- result.try(
+    store.open(storage)
+    |> result.map_error(fn(_) { actor.InitFailed("Storage is unavailable") }),
+  )
   let name = new_name()
   let factory = new_factory_name()
-  let assert Ok(_) =
+  use _ <- result.try(
     static_supervisor.new(static_supervisor.RestForOne)
     |> static_supervisor.add(
       supervision.worker(fn() { start_owner(name, storage, factory) }),
     )
     |> static_supervisor.add(document_factory(factory))
-    |> static_supervisor.start
-  from_name(name, storage)
+    |> store.start_supervisor,
+  )
+  Ok(from_name(name, storage))
 }
 
 pub fn storage(session: Session) -> store.Backend {
@@ -475,7 +516,7 @@ pub fn document_owner(
   session: Session,
   topic: String,
 ) -> Result(process.Pid, Nil) {
-  case doc_registry.lookup(registry(session), topic) {
+  case document_registry.lookup(registry(session), topic) {
     Ok(subject) -> process.subject_owner(subject)
     Error(Nil) -> Error(Nil)
   }
@@ -487,8 +528,8 @@ pub fn document_owner(
 // mechanical test on the old single-actor code: did the handler continue with a
 // *modified* state?
 //
-// - Mutating handlers use `call_doc`, which starts an actor if there isn't one.
-// - Non-mutating handlers use `send_doc` or answer from storage directly, so
+// - Mutating handlers use `call_document`, which starts an actor if there isn't one.
+// - Non-mutating handlers use `send_document` or answer from storage directly, so
 //   they never bring a document into memory. Reading must not be able to
 //   allocate, or any `GET` on an unknown document would spawn an actor.
 
@@ -497,47 +538,57 @@ pub fn document_owner(
 /// The ETS read is the fast path and happens right here in the calling process.
 /// Only a miss costs a message, and only to the owner, which serializes starts
 /// so two callers racing on the same cold document cannot produce two actors.
-fn resolve(session: Session, topic: String) -> Subject(Msg) {
-  case doc_registry.lookup(registry(session), topic) {
-    Ok(subject) -> subject
+fn resolve(session: Session, topic: String) -> Result(Subject(Message), Nil) {
+  case document_registry.lookup(registry(session), topic) {
+    Ok(subject) -> Ok(subject)
     Error(Nil) -> start_document_actor(session, topic)
   }
 }
 
-fn start_document_actor(session: Session, topic: String) -> Subject(Msg) {
-  let assert Ok(subject) =
-    process.call(owner_subject(session), 1000, EnsureStarted(topic, _))
-  subject
+fn start_document_actor(
+  session: Session,
+  topic: String,
+) -> Result(Subject(Message), Nil) {
+  safe_call.call(owner_subject(session), 1000, EnsureStarted(topic, _))
+  |> result.replace_error(Nil)
+  |> result.flatten
 }
 
-/// Call a document actor, tolerating a registry row that has just gone stale.
-///
-/// A row can outlive its actor for a moment: an actor deletes its own row as it
-/// stops, and the owner's monitor is only a backstop, so a caller can read a row
-/// microseconds before the actor goes away. `process.call` panics on a dead
-/// callee — it monitors, so it fails fast rather than after the timeout — and
-/// panicking here would take down a channel process for what is a routine race.
-/// Retry once against a freshly started actor instead.
-fn call_doc(
+/// Retry observed pre-deadline death once. Timeouts never replay, even when
+/// the actor completes a durable write and dies immediately after the deadline.
+fn call_document(
   session: Session,
   topic: String,
   timeout: Int,
-  make: fn(Subject(reply)) -> Msg,
-) -> reply {
-  let subject = resolve(session, topic)
-  case exception.rescue(fn() { process.call(subject, timeout, make) }) {
-    Ok(value) -> value
-    Error(_) -> {
-      case subject_is_alive(subject) {
-        True -> panic as "Document actor call failed while its owner is alive"
-        False ->
-          process.call(start_document_actor(session, topic), timeout, make)
-      }
+  make: fn(Subject(reply)) -> Message,
+) -> Result(reply, Nil) {
+  use subject <- result.try(resolve(session, topic))
+  case safe_call.call(subject, timeout, make) {
+    Ok(value) -> Ok(value)
+    Error(safe_call.Timeout) | Error(safe_call.HelperExited(_)) -> Error(Nil)
+    Error(safe_call.Unavailable) | Error(safe_call.TargetExited(_)) -> {
+      // Document subjects are PID-bound, not restart-rebound named subjects.
+      use replacement <- result.try(start_document_actor(session, topic))
+      safe_call.call(replacement, timeout, make)
+      |> result.replace_error(Nil)
     }
   }
 }
 
-fn subject_is_alive(subject: Subject(Msg)) -> Bool {
+/// Publication callbacks and initial builds must not run twice after a
+/// document process fails partway through a durable write.
+fn call_document_once(
+  session: Session,
+  topic: String,
+  timeout: Int,
+  make: fn(Subject(reply)) -> Message,
+) -> Result(reply, Nil) {
+  use subject <- result.try(resolve(session, topic))
+  safe_call.call(subject, timeout, make)
+  |> result.replace_error(Nil)
+}
+
+fn subject_is_alive(subject: Subject(Message)) -> Bool {
   case process.subject_owner(subject) {
     Ok(pid) -> process.is_alive(pid)
     Error(Nil) -> False
@@ -547,31 +598,32 @@ fn subject_is_alive(subject: Subject(Msg)) -> Bool {
 /// Fire-and-forget to a document that is already in memory, dropping the
 /// message if it is not. Only for messages whose effect on a document nobody has
 /// loaded would be nil anyway.
-fn send_doc(session: Session, topic: String, message: Msg) -> Nil {
-  case doc_registry.lookup(registry(session), topic) {
+fn send_document(session: Session, topic: String, message: Message) -> Nil {
+  case document_registry.lookup(registry(session), topic) {
     Ok(subject) -> process.send(subject, message)
     Error(Nil) -> Nil
   }
 }
 
-pub fn create(session: Session, topic: String) -> Bool {
-  call_doc(session, topic, 1000, Create(topic, _))
+pub fn create(session: Session, topic: String) -> Result(Bool, Nil) {
+  call_document(session, topic, 1000, Create(topic, _))
 }
 
 pub fn create_initialized(
   session: Session,
   topic: String,
-  build: fn() -> Result(Option(#(String, Int)), Nil),
-) -> CreateInitializedResult {
-  process.call(resolve(session, topic), 10_000, CreateInitialized(
-    topic,
-    build,
-    _,
-  ))
+  build: fn() -> Result(Option(#(String, Int)), initial_summary.PersistError),
+) -> Result(CreateInitializedResult, Nil) {
+  call_document_once(session, topic, 10_000, CreateInitialized(topic, build, _))
+  |> result.flatten
 }
 
-pub fn join(session: Session, topic: String, client_id: String) -> Bool {
-  call_doc(session, topic, 1000, Join(topic, client_id, _))
+pub fn join(
+  session: Session,
+  topic: String,
+  client_id: String,
+) -> Result(Bool, Nil) {
+  call_document(session, topic, 1000, Join(topic, client_id, _))
 }
 
 pub fn connect(
@@ -582,8 +634,8 @@ pub fn connect(
   client: String,
   join_data: String,
   timestamp: Int,
-) -> ConnectionResult {
-  call_doc(session, topic, 1000, Connect(
+) -> Result(ConnectionResult, Nil) {
+  call_document(session, topic, 1000, Connect(
     topic,
     client_id,
     mode,
@@ -599,8 +651,8 @@ pub fn join_presence(
   topic: String,
   client_id: String,
   mode: Mode,
-) -> Bool {
-  call_doc(session, topic, 1000, JoinPresence(topic, client_id, mode, _))
+) -> Result(Bool, Nil) {
+  call_document(session, topic, 1000, JoinPresence(topic, client_id, mode, _))
 }
 
 pub fn join_sequenced(
@@ -609,8 +661,8 @@ pub fn join_sequenced(
   client_id: String,
   data: String,
   timestamp: Int,
-) -> JoinResult {
-  call_doc(session, topic, 1000, JoinSequenced(
+) -> Result(JoinResult, Nil) {
+  call_document(session, topic, 1000, JoinSequenced(
     topic,
     client_id,
     data,
@@ -623,26 +675,33 @@ pub fn submit(
   session: Session,
   topic: String,
   client_id: String,
-  csn: Int,
-  rsn: Int,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
   contents: String,
-) -> SubmitResult {
-  call_doc(session, topic, 1000, Submit(topic, client_id, csn, rsn, contents, _))
+) -> Result(SubmitResult, Nil) {
+  call_document(session, topic, 1000, Submit(
+    topic,
+    client_id,
+    client_sequence_number,
+    reference_sequence_number,
+    contents,
+    _,
+  ))
 }
 
 pub fn submit_message(
   session: Session,
   topic: String,
   client_id: String,
-  csn: Int,
-  rsn: Int,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
   build: fn(Int, Int) -> String,
-) -> SubmitMessageResult {
-  call_doc(session, topic, 1000, SubmitMessage(
+) -> Result(SubmitMessageResult, Nil) {
+  call_document(session, topic, 1000, SubmitMessage(
     topic,
     client_id,
-    csn,
-    rsn,
+    client_sequence_number,
+    reference_sequence_number,
     build,
     _,
   ))
@@ -652,17 +711,17 @@ pub fn submit_summary(
   session: Session,
   topic: String,
   client_id: String,
-  csn: Int,
-  rsn: Int,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
   contents: String,
   response_contents: String,
   handle: Option(String),
-) -> SubmitSummaryResult {
-  process.call(resolve(session, topic), 1000, SubmitSummary(
+) -> Result(SubmitSummaryResult, Nil) {
+  call_document_once(session, topic, 1000, SubmitSummary(
     topic,
     client_id,
-    csn,
-    rsn,
+    client_sequence_number,
+    reference_sequence_number,
     contents,
     response_contents,
     handle,
@@ -674,23 +733,23 @@ pub fn submit_summary_messages(
   session: Session,
   topic: String,
   client_id: String,
-  csn: Int,
-  rsn: Int,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
   build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
     #(String, String, Option(String)),
-) -> SubmitSummaryMessagesResult {
-  process.call(resolve(session, topic), 1000, SubmitSummaryMessages(
+) -> Result(SubmitSummaryMessagesResult, Nil) {
+  call_document_once(session, topic, 1000, SubmitSummaryMessages(
     topic,
     client_id,
-    csn,
-    rsn,
+    client_sequence_number,
+    reference_sequence_number,
     build,
     _,
   ))
 }
 
 pub fn leave(session: Session, topic: String, client_id: String) -> Nil {
-  send_doc(session, topic, Leave(topic, client_id))
+  send_document(session, topic, Leave(topic, client_id))
 }
 
 pub fn leave_presence(
@@ -698,7 +757,7 @@ pub fn leave_presence(
   topic: String,
   client_id: String,
 ) -> Nil {
-  send_doc(session, topic, LeavePresence(topic, client_id))
+  send_document(session, topic, LeavePresence(topic, client_id))
 }
 
 pub fn leave_sequenced(
@@ -706,33 +765,43 @@ pub fn leave_sequenced(
   topic: String,
   client_id: String,
   timestamp: Int,
-) -> LeaveResult {
-  call_doc(session, topic, 1000, LeaveSequenced(topic, client_id, timestamp, _))
+) -> Result(LeaveResult, Nil) {
+  call_document(session, topic, 1000, LeaveSequenced(
+    topic,
+    client_id,
+    timestamp,
+    _,
+  ))
 }
 
-/// Ops after `sn`, straight from storage — no process involved, hot or cold.
+/// Ops after `sequence_number`, straight from storage — no process involved.
 ///
 /// Safe because every submit handler now writes before it acks, and both
-/// backends' writes are synchronous (`memory_store` blocks on a `process.call`,
+/// backends' writes are synchronous (`memory_store` blocks on a safe call,
 /// `shelf_store` inserts into ETS/DETS inline). So anything a caller has been
 /// told was assigned is already readable here. This briefly routed through the
 /// document's actor instead, to close the window the two mis-ordered handlers
 /// left open before `2e59238`; fixing the order removed the reason.
-pub fn since(session: Session, topic: String, sn: Int) -> List(#(Int, String)) {
-  store.get_ops(session.storage, topic) |> list.filter(fn(op) { op.0 > sn })
+pub fn since(
+  session: Session,
+  topic: String,
+  sequence_number: Int,
+) -> Result(List(#(Int, String)), Nil) {
+  store.get_ops(session.storage, topic)
+  |> result.map(list.filter(_, fn(op) { op.0 > sequence_number }))
 }
 
 pub fn clients(session: Session, topic: String) -> List(String) {
-  case doc_registry.lookup(registry(session), topic) {
+  case document_registry.lookup(registry(session), topic) {
     Ok(subject) -> process.call(subject, 1000, Clients(topic, _))
-    // A document with no actor has no presence: `doc_state.rehydrate` starts
+    // A document with no actor has no presence: `document_state.rehydrate` starts
     // with an empty roster, so the old code's answer here was `[]` too.
     Error(Nil) -> []
   }
 }
 
 pub fn roster(session: Session, topic: String) -> List(#(String, String)) {
-  case doc_registry.lookup(registry(session), topic) {
+  case document_registry.lookup(registry(session), topic) {
     Ok(subject) -> process.call(subject, 1000, Roster(topic, _))
     Error(Nil) -> []
   }
@@ -742,19 +811,25 @@ pub fn roster(session: Session, topic: String) -> List(#(String, String)) {
 ///
 /// Deliberately allocation-free — this is reachable from REST paths that do not
 /// require a document to exist, so it must not be able to spawn an actor.
-pub fn exists(session: Session, topic: String) -> Bool {
-  case doc_registry.lookup(registry(session), topic) {
-    Ok(subject) -> process.call(subject, 1000, Exists(topic, _))
-    Error(Nil) -> doc_state.stored_document_exists(session.storage, topic)
+pub fn exists(session: Session, topic: String) -> Result(Bool, Nil) {
+  case document_registry.lookup(registry(session), topic) {
+    Ok(subject) ->
+      safe_call.call(subject, 1000, Exists(topic, _))
+      |> result.replace_error(Nil)
+    Error(Nil) -> document_state.stored_document_exists(session.storage, topic)
   }
 }
 
-pub fn sequence_number(session: Session, topic: String) -> Int {
-  case doc_registry.lookup(registry(session), topic) {
-    Ok(subject) -> process.call(subject, 1000, SequenceNumber(topic, _))
+pub fn sequence_number(session: Session, topic: String) -> Result(Int, Nil) {
+  case document_registry.lookup(registry(session), topic) {
+    Ok(subject) ->
+      safe_call.call(subject, 1000, SequenceNumber(topic, _))
+      |> result.replace_error(Nil)
     // Same rebuild the actor would do on its first touch, without keeping it.
     Error(Nil) ->
-      doc_state.rehydrate(session.storage, topic).seq.sequence_number
+      document_state.rehydrate(session.storage, topic)
+      |> result.map(fn(document) { document.sequence_state.sequence_number })
+      |> result.replace_error(Nil)
   }
 }
 
@@ -768,35 +843,56 @@ pub fn set_summary(
   session: Session,
   topic: String,
   handle: String,
-  sn: Int,
-) -> Nil {
-  call_doc(session, topic, 1000, SetSummary(topic, handle, sn, _))
+  sequence_number: Int,
+) -> Result(Nil, Nil) {
+  call_document(session, topic, 1000, SetSummary(
+    topic,
+    handle,
+    sequence_number,
+    _,
+  ))
 }
 
 /// Advance a client's reference sequence number without sequencing an op, so
 /// an idle client still lets the minimum sequence number move. Fire-and-forget,
 /// mirroring levee's `Session.update_client_rsn` cast.
-pub fn update_client_rsn(
+pub fn update_client_reference_sequence_number(
   session: Session,
   topic: String,
   client_id: String,
-  rsn: Int,
+  reference_sequence_number: Int,
 ) -> Nil {
-  send_doc(session, topic, UpdateClientRsn(topic, client_id, rsn))
+  send_document(
+    session,
+    topic,
+    UpdateClientReferenceSequenceNumber(
+      topic,
+      client_id,
+      reference_sequence_number,
+    ),
+  )
 }
 
 pub fn initialize_summary(
   session: Session,
   topic: String,
   handle: String,
-  sn: Int,
-) -> Nil {
-  call_doc(session, topic, 1000, InitializeSummary(topic, handle, sn, _))
+  sequence_number: Int,
+) -> Result(Nil, Nil) {
+  call_document(session, topic, 1000, InitializeSummary(
+    topic,
+    handle,
+    sequence_number,
+    _,
+  ))
 }
 
 /// The stored pointer can lag a durable ack after an interrupted publication.
 /// Use `published_summary` for an authorized read that must finish recovery.
-pub fn summary(session: Session, topic: String) -> Result(#(String, Int), Nil) {
+pub fn summary(
+  session: Session,
+  topic: String,
+) -> Result(#(String, Int), store.ReadError) {
   store.get_summary(session.storage, topic)
 }
 
@@ -805,29 +901,35 @@ pub fn published_summary(
   session: Session,
   topic: String,
 ) -> Result(Option(#(String, Int)), git.PublicationError) {
-  case
-    exception.rescue(fn() {
-      let has_ref = case string.split(topic, ":") {
-        ["document", tenant, document_id, ..rest] ->
-          result.is_ok(git.get_ref(
-            session.storage,
-            tenant,
-            git.summary_ref(string.join([document_id, ..rest], ":")),
-          ))
-        _ -> False
-      }
+  use has_ref <- result.try(case string.split(topic, ":") {
+    ["document", tenant, document_id, ..rest] ->
       case
-        doc_state.stored_document_exists(session.storage, topic)
-        || has_ref
-        || result.is_ok(doc_registry.lookup(registry(session), topic))
+        git.get_ref(
+          session.storage,
+          tenant,
+          git.summary_ref(string.join([document_id, ..rest], ":")),
+        )
       {
-        False -> Ok(None)
-        True -> process.call(resolve(session, topic), 10_000, PublishedSummary)
+        Ok(_) -> Ok(True)
+        Error(store.NotFound) -> Ok(False)
+        Error(store.Unavailable) -> Error(git.StorageUnavailable)
       }
-    })
+    _ -> Ok(False)
+  })
+  use stored <- result.try(
+    document_state.stored_document_exists(session.storage, topic)
+    |> result.replace_error(git.StorageUnavailable),
+  )
+  case
+    stored
+    || has_ref
+    || result.is_ok(document_registry.lookup(registry(session), topic))
   {
-    Ok(result) -> result
-    Error(_) -> Error(git.StorageUnavailable)
+    False -> Ok(None)
+    True ->
+      call_document_once(session, topic, 10_000, PublishedSummary)
+      |> result.replace_error(git.StorageUnavailable)
+      |> result.flatten
   }
 }
 
@@ -839,28 +941,23 @@ pub fn write_ref(
   sha: String,
   create: Bool,
 ) -> RefWriteResult {
-  case
-    exception.rescue(fn() {
-      case git.head_document(ref) {
-        None -> write_generic_ref(session.storage, tenant, ref, sha, create)
-        Some(document_id) ->
-          process.call(
-            resolve(session, store.topic(tenant, document_id)),
-            10_000,
-            WriteHeadRef(
-              tenant,
-              ref,
-              sha,
-              create,
-              document_id == caller_document,
-              _,
-            ),
-          )
-      }
-    })
-  {
-    Ok(result) -> result
-    Error(_) -> RefUnavailable
+  case git.head_document(ref) {
+    None -> write_generic_ref(session.storage, tenant, ref, sha, create)
+    Some(document_id) ->
+      call_document_once(
+        session,
+        store.topic(tenant, document_id),
+        10_000,
+        WriteHeadRef(
+          tenant,
+          ref,
+          sha,
+          create,
+          document_id == caller_document,
+          _,
+        ),
+      )
+      |> result.unwrap(RefUnavailable)
   }
 }
 
@@ -890,16 +987,16 @@ fn write_generic_ref(
 /// Now a direct ETS read of the registry's size rather than a process call,
 /// since one live actor is exactly one cached document.
 pub fn cached_documents(session: Session) -> Int {
-  doc_registry.size(registry(session))
+  document_registry.size(registry(session))
 }
 
 // ── The registry owner ─────────────────────────────────────────────────────
 
 type OwnerState {
   OwnerState(
-    registry: doc_registry.Registry(Subject(Msg)),
+    registry: document_registry.Registry(Subject(Message)),
     storage: store.Backend,
-    factory: DocFactory,
+    factory: DocumentFactory,
     idle_ms: Int,
     /// Monitor → the topic it was taken for, so a `DOWN` can find the row to
     /// clean up.
@@ -909,14 +1006,14 @@ type OwnerState {
 
 fn handle_owner(
   state: OwnerState,
-  message: OwnerMsg,
-) -> actor.Next(OwnerState, OwnerMsg) {
+  message: OwnerMessage,
+) -> actor.Next(OwnerState, OwnerMessage) {
   case message {
     EnsureStarted(topic, reply) ->
       // Re-check under serialization: two callers can both miss the ETS read and
       // both land here, and the second must get the first one's actor rather
       // than starting a duplicate. This is why starts go through one process.
-      case doc_registry.lookup(state.registry, topic) {
+      case document_registry.lookup(state.registry, topic) {
         Ok(subject) -> {
           case subject_is_alive(subject) {
             True -> {
@@ -924,7 +1021,7 @@ fn handle_owner(
               actor.continue(state)
             }
             False -> {
-              doc_registry.delete(state.registry, topic)
+              document_registry.delete(state.registry, topic)
               start_child(state, topic, reply)
             }
           }
@@ -940,10 +1037,10 @@ fn handle_owner(
               // A document that stopped and was immediately restarted has a live
               // actor under the same topic, and deleting its row here would
               // orphan it.
-              case doc_registry.lookup(state.registry, topic) {
+              case document_registry.lookup(state.registry, topic) {
                 Ok(current) ->
                   case process.subject_owner(current) == Ok(pid) {
-                    True -> doc_registry.delete(state.registry, topic)
+                    True -> document_registry.delete(state.registry, topic)
                     False -> Nil
                   }
                 Error(Nil) -> Nil
@@ -965,8 +1062,8 @@ fn handle_owner(
 fn start_child(
   state: OwnerState,
   topic: String,
-  reply: Subject(Result(Subject(Msg), Nil)),
-) -> actor.Next(OwnerState, OwnerMsg) {
+  reply: Subject(Result(Subject(Message), Nil)),
+) -> actor.Next(OwnerState, OwnerMessage) {
   let argument = #(topic, state.storage, state.registry, state.idle_ms)
   case
     factory_supervisor.start_child(
@@ -975,7 +1072,7 @@ fn start_child(
     )
   {
     Ok(started) -> {
-      doc_registry.insert(state.registry, topic, started.data)
+      document_registry.insert(state.registry, topic, started.data)
       let monitor = process.monitor(started.pid)
       process.send(reply, Ok(started.data))
       actor.continue(
@@ -997,12 +1094,16 @@ fn start_child(
 /// Start the actor for one document. The factory's template, so this is only
 /// ever called by the owner via `factory_supervisor.start_child`.
 fn start_document(
-  argument: DocArgument,
-) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
+  argument: DocumentArgument,
+) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   let #(topic, storage, registry, idle_ms) = argument
   actor.new_with_initialiser(1000, fn(self) {
     schedule_sweep(self, idle_ms)
-    actor.initialised(DocState(self:, doc: None, membership_reconciled: False))
+    actor.initialised(DocumentState(
+      self:,
+      document: None,
+      membership_reconciled: False,
+    ))
     |> actor.returning(self)
     |> Ok
   })
@@ -1020,7 +1121,11 @@ fn start_document(
 /// bookkeeping. Read-only handlers do not write back, so a document nobody is
 /// changing ages out even while it is being read; that is harmless, because
 /// stopping is just a cache drop and this rebuilds it.
-fn doc(storage: store.Backend, topic: String, state: DocState) -> Doc {
+fn document(
+  storage: store.Backend,
+  topic: String,
+  state: DocumentState,
+) -> Document {
   let assert Ok(document) = recover_document(storage, topic, state)
   document
 }
@@ -1028,25 +1133,27 @@ fn doc(storage: store.Backend, topic: String, state: DocState) -> Doc {
 fn recover_document(
   storage: store.Backend,
   topic: String,
-  state: DocState,
-) -> Result(Doc, git.PublicationError) {
-  case state.doc {
-    Some(document) -> Ok(Doc(..document, last_touched_ms: doc_state.now_ms()))
+  state: DocumentState,
+) -> Result(Document, git.PublicationError) {
+  case state.document {
+    Some(document) ->
+      Ok(Document(..document, last_touched_ms: document_state.now_ms()))
     None -> {
-      use recovery <- result.try(doc_state.recover(storage, topic))
+      use recovery <- result.try(document_state.recover(storage, topic))
       list.each(recovery.warnings, log_summary_recovery(topic, _))
       use Nil <- result.try(git.adopt_commits(
         storage,
         topic,
         recovery.commit_bodies,
       ))
-      let #(handle, sn) = recovery.document.summary
+      let #(handle, sequence_number) = recovery.document.summary
       use Nil <- result.try(
         case
-          handle != "" && store.get_summary(storage, topic) != Ok(#(handle, sn))
+          handle != ""
+          && store.get_summary(storage, topic) != Ok(#(handle, sequence_number))
         {
           True ->
-            store.put_summary(storage, topic, handle, sn)
+            store.put_summary(storage, topic, handle, sequence_number)
             |> result.replace_error(git.StorageUnavailable)
           False -> Ok(Nil)
         },
@@ -1090,31 +1197,39 @@ fn reconcile_ref(
 fn log_summary_recovery(topic: String, reason: String) -> Nil
 
 /// The `existing` flag every join-shaped reply carries: is this document already
-/// known? Holding a cached `Doc` is the in-memory half — the same test the old
-/// single actor made against its `docs` dict.
+/// known? Holding a cached `Document` is the in-memory half — the same test the old
+/// single actor made against its document dictionary.
 fn already_exists(
   storage: store.Backend,
   topic: String,
-  state: DocState,
+  state: DocumentState,
 ) -> Bool {
-  case state.doc {
+  case state.document {
     Some(_) -> True
-    None -> doc_state.stored_document_exists(storage, topic)
+    None -> {
+      let assert Ok(exists) =
+        document_state.stored_document_exists(storage, topic)
+      exists
+    }
   }
 }
 
-fn cache(state: DocState, document: Doc) -> actor.Next(DocState, Msg) {
-  actor.continue(DocState(..state, doc: Some(document)))
+fn cache(
+  state: DocumentState,
+  document: Document,
+) -> actor.Next(DocumentState, Message) {
+  actor.continue(DocumentState(..state, document: Some(document)))
 }
 
 fn reconcile_membership(
   storage: store.Backend,
   topic: String,
-  document: Doc,
-) -> #(Doc, List(#(Int, String))) {
+  document: Document,
+) -> #(Document, List(#(Int, String))) {
+  let assert Ok(ops) = store.get_ops(storage, topic)
   let unmatched =
-    store.get_ops(storage, topic)
-    |> doc_state.unmatched_clients
+    ops
+    |> document_state.unmatched_clients
     |> list.filter(fn(client_id) { !dict.has_key(document.presence, client_id) })
   let #(reconciled, newest_first) =
     list.fold(unmatched, #(document, []), fn(acc, client_id) {
@@ -1128,36 +1243,43 @@ fn reconcile_membership(
 fn sequence_leave(
   storage: store.Backend,
   topic: String,
-  document: Doc,
+  document: Document,
   client_id: String,
   timestamp: Int,
-) -> #(Doc, #(Int, String)) {
-  let sn = document.seq.sequence_number + 1
-  let left = sequencing.client_leave(document.seq, client_id)
-  let seq = sequencing.SequenceState(..left, sequence_number: sn)
+) -> #(Document, #(Int, String)) {
+  let sequence_number = document.sequence_state.sequence_number + 1
+  let left = sequencing.client_leave(document.sequence_state, client_id)
+  let sequence_state =
+    sequencing.SequenceState(..left, sequence_number: sequence_number)
   let data = json.string(client_id) |> json.to_string
   let message =
-    system_message("leave", data, sn, seq.minimum_sequence_number, timestamp)
-  persist_op(storage, topic, sn, message)
+    system_message(
+      "leave",
+      data,
+      sequence_number,
+      sequence_state.minimum_sequence_number,
+      timestamp,
+    )
+  persist_op(storage, topic, sequence_number, message)
   #(
-    Doc(
+    Document(
       ..document,
-      seq: seq,
-      history: doc_state.remember(document, #(sn, message)),
+      sequence_state: sequence_state,
+      history: document_state.remember(document, #(sequence_number, message)),
       presence: dict.delete(document.presence, client_id),
     ),
-    #(sn, message),
+    #(sequence_number, message),
   )
 }
 
 fn handle(
   topic: String,
   storage: store.Backend,
-  registry: doc_registry.Registry(Subject(Msg)),
+  registry: document_registry.Registry(Subject(Message)),
   idle_ms: Int,
-  state: DocState,
-  message: Msg,
-) -> actor.Next(DocState, Msg) {
+  state: DocumentState,
+  message: Message,
+) -> actor.Next(DocumentState, Message) {
   case message {
     PublishedSummary(reply) -> {
       let recovered = {
@@ -1190,7 +1312,7 @@ fn handle(
     Create(topic, reply) -> {
       let existing = already_exists(storage, topic, state)
       persist_document(storage, topic)
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       process.send(reply, existing)
       cache(state, document)
     }
@@ -1198,36 +1320,43 @@ fn handle(
       let existing = already_exists(storage, topic, state)
       case existing {
         True -> {
-          process.send(reply, AlreadyExists)
+          process.send(reply, Ok(AlreadyExists))
           actor.continue(state)
         }
         False ->
           case build() {
-            Error(Nil) -> {
-              process.send(reply, InvalidInitialSummary)
+            Error(initial_summary.StorageUnavailable) -> {
+              process.send(reply, Error(Nil))
+              actor.continue(state)
+            }
+            Error(initial_summary.InvalidSummary) -> {
+              process.send(reply, Ok(InvalidInitialSummary))
               actor.continue(state)
             }
             Ok(summary) -> {
               persist_document(storage, topic)
-              let #(seq, summary_state) = case summary {
-                Some(#(handle, sn)) -> {
-                  persist_summary(storage, topic, handle, sn)
-                  #(sequencing.from_checkpoint(sn, sn), #(handle, sn))
+              let #(sequence_state, summary_state) = case summary {
+                Some(#(handle, sequence_number)) -> {
+                  persist_summary(storage, topic, handle, sequence_number)
+                  #(
+                    sequencing.from_checkpoint(sequence_number, sequence_number),
+                    #(handle, sequence_number),
+                  )
                 }
                 None -> {
                   let assert Ok(Nil) = reconcile_ref(storage, topic, #("", 0))
                   #(sequencing.new(), #("", 0))
                 }
               }
-              process.send(reply, Created)
+              process.send(reply, Ok(Created))
               cache(
                 state,
-                Doc(
-                  seq: seq,
+                Document(
+                  sequence_state: sequence_state,
                   history: [],
                   summary: summary_state,
                   presence: dict.new(),
-                  last_touched_ms: doc_state.now_ms(),
+                  last_touched_ms: document_state.now_ms(),
                 ),
               )
             }
@@ -1237,53 +1366,57 @@ fn handle(
     Connect(topic, client_id, mode, client, join_data, timestamp, reply) -> {
       let existing = already_exists(storage, topic, state)
       persist_document(storage, topic)
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       let #(document, recovery) = case state.membership_reconciled {
         True -> #(document, [])
         False -> reconcile_membership(storage, topic, document)
       }
       let roster = dict.to_list(document.presence)
-      let #(handle, summary_sn) = document.summary
+      let #(handle, summary_sequence_number) = document.summary
       case mode {
         Write -> {
-          let sn = document.seq.sequence_number + 1
+          let sequence_number = document.sequence_state.sequence_number + 1
           let joined =
             sequencing.client_join(
-              document.seq,
+              document.sequence_state,
               client_id,
-              document.seq.sequence_number,
+              document.sequence_state.sequence_number,
             )
-          let seq = sequencing.SequenceState(..joined, sequence_number: sn)
+          let sequence_state =
+            sequencing.SequenceState(..joined, sequence_number: sequence_number)
           let message =
             system_message(
               "join",
               join_data,
-              sn,
-              seq.minimum_sequence_number,
+              sequence_number,
+              sequence_state.minimum_sequence_number,
               timestamp,
             )
-          persist_op(storage, topic, sn, message)
+          persist_op(storage, topic, sequence_number, message)
           process.send(
             reply,
             Connected(
               existing,
               roster,
-              doc_state.initial_messages(
-                doc_state.remember(document, #(sn, message)),
+              document_state.initial_messages(
+                document_state.remember(document, #(sequence_number, message)),
               ),
               handle,
-              summary_sn,
-              sn,
+              summary_sequence_number,
+              sequence_number,
               recovery,
-              Writer(sn, message),
+              Writer(sequence_number, message),
             ),
           )
           cache(
-            DocState(..state, membership_reconciled: True),
-            Doc(
+            DocumentState(..state, membership_reconciled: True),
+            Document(
               ..document,
-              seq: seq,
-              history: doc_state.remember(document, #(sn, message)),
+              sequence_state: sequence_state,
+              history: document_state.remember(document, #(
+                sequence_number,
+                message,
+              )),
               presence: dict.insert(document.presence, client_id, client),
             ),
           )
@@ -1294,17 +1427,17 @@ fn handle(
             Connected(
               existing,
               roster,
-              doc_state.initial_messages(document.history),
+              document_state.initial_messages(document.history),
               handle,
-              summary_sn,
-              document.seq.sequence_number,
+              summary_sequence_number,
+              document.sequence_state.sequence_number,
               recovery,
               Reader,
             ),
           )
           cache(
-            DocState(..state, membership_reconciled: True),
-            Doc(
+            DocumentState(..state, membership_reconciled: True),
+            Document(
               ..document,
               presence: dict.insert(document.presence, client_id, client),
             ),
@@ -1315,16 +1448,16 @@ fn handle(
     Join(topic, client_id, reply) -> {
       let existing = already_exists(storage, topic, state)
       persist_document(storage, topic)
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       process.send(reply, existing)
       cache(
         state,
-        Doc(
+        Document(
           ..document,
-          seq: sequencing.client_join(
-            document.seq,
+          sequence_state: sequencing.client_join(
+            document.sequence_state,
             client_id,
-            document.seq.sequence_number,
+            document.sequence_state.sequence_number,
           ),
           presence: dict.insert(
             document.presence,
@@ -1337,11 +1470,11 @@ fn handle(
     JoinPresence(topic, client_id, mode, reply) -> {
       let existing = already_exists(storage, topic, state)
       persist_document(storage, topic)
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       process.send(reply, existing)
       cache(
         state,
-        Doc(
+        Document(
           ..document,
           presence: dict.insert(
             document.presence,
@@ -1354,28 +1487,40 @@ fn handle(
     JoinSequenced(topic, client_id, data, timestamp, reply) -> {
       let existing = already_exists(storage, topic, state)
       persist_document(storage, topic)
-      let document = doc(storage, topic, state)
-      let sn = document.seq.sequence_number + 1
+      let document = document(storage, topic, state)
+      let sequence_number = document.sequence_state.sequence_number + 1
       let joined =
         sequencing.client_join(
-          document.seq,
+          document.sequence_state,
           client_id,
-          document.seq.sequence_number,
+          document.sequence_state.sequence_number,
         )
-      let seq = sequencing.SequenceState(..joined, sequence_number: sn)
+      let sequence_state =
+        sequencing.SequenceState(..joined, sequence_number: sequence_number)
       let message =
-        system_message("join", data, sn, seq.minimum_sequence_number, timestamp)
-      persist_op(storage, topic, sn, message)
+        system_message(
+          "join",
+          data,
+          sequence_number,
+          sequence_state.minimum_sequence_number,
+          timestamp,
+        )
+      persist_op(storage, topic, sequence_number, message)
       process.send(
         reply,
-        Joined(existing, sn, seq.minimum_sequence_number, message),
+        Joined(
+          existing,
+          sequence_number,
+          sequence_state.minimum_sequence_number,
+          message,
+        ),
       )
       cache(
         state,
-        Doc(
+        Document(
           ..document,
-          seq: seq,
-          history: doc_state.remember(document, #(sn, message)),
+          sequence_state: sequence_state,
+          history: document_state.remember(document, #(sequence_number, message)),
           presence: dict.insert(
             document.presence,
             client_id,
@@ -1385,78 +1530,135 @@ fn handle(
       )
     }
     Leave(topic, client_id) -> {
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       cache(
         state,
-        Doc(
+        Document(
           ..document,
-          seq: sequencing.client_leave(document.seq, client_id),
+          sequence_state: sequencing.client_leave(
+            document.sequence_state,
+            client_id,
+          ),
           presence: dict.delete(document.presence, client_id),
         ),
       )
     }
     LeavePresence(topic, client_id) -> {
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       cache(
         state,
-        Doc(..document, presence: dict.delete(document.presence, client_id)),
+        Document(
+          ..document,
+          presence: dict.delete(document.presence, client_id),
+        ),
       )
     }
     LeaveSequenced(topic, client_id, timestamp, reply) -> {
-      let document = doc(storage, topic, state)
-      let #(document, #(sn, message)) =
+      let document = document(storage, topic, state)
+      let #(document, #(sequence_number, message)) =
         sequence_leave(storage, topic, document, client_id, timestamp)
       process.send(
         reply,
-        Left(sn, document.seq.minimum_sequence_number, message),
+        Left(
+          sequence_number,
+          document.sequence_state.minimum_sequence_number,
+          message,
+        ),
       )
       cache(state, document)
     }
-    Submit(topic, client_id, csn, rsn, contents, reply) -> {
-      let document = doc(storage, topic, state)
+    Submit(
+      topic,
+      client_id,
+      client_sequence_number,
+      reference_sequence_number,
+      contents,
+      reply,
+    ) -> {
+      let document = document(storage, topic, state)
       case
-        sequencing.assign_sequence_number(document.seq, client_id, csn, rsn)
+        sequencing.assign_sequence_number(
+          document.sequence_state,
+          client_id,
+          client_sequence_number,
+          reference_sequence_number,
+        )
       {
-        sequencing.SequenceOk(seq, sn, msn) -> {
+        sequencing.SequenceOk(
+          sequence_state,
+          sequence_number,
+          minimum_sequence_number,
+        ) -> {
           // Durable before acked, matching `SubmitMessage`. Replying first let
           // the caller wake and read storage before this write ran.
-          persist_op(storage, topic, sn, contents)
-          process.send(reply, Assigned(sn, msn))
+          persist_op(storage, topic, sequence_number, contents)
+          process.send(
+            reply,
+            Assigned(sequence_number, minimum_sequence_number),
+          )
           cache(
             state,
-            Doc(
+            Document(
               ..document,
-              seq: seq,
-              history: doc_state.remember(document, #(sn, contents)),
+              sequence_state: sequence_state,
+              history: document_state.remember(document, #(
+                sequence_number,
+                contents,
+              )),
             ),
           )
         }
         sequencing.SequenceError(_) -> {
-          process.send(reply, Rejected(document.seq.sequence_number))
+          process.send(reply, Rejected(document.sequence_state.sequence_number))
           actor.continue(state)
         }
       }
     }
-    SubmitMessage(topic, client_id, csn, rsn, build, reply) -> {
-      let document = doc(storage, topic, state)
+    SubmitMessage(
+      topic,
+      client_id,
+      client_sequence_number,
+      reference_sequence_number,
+      build,
+      reply,
+    ) -> {
+      let document = document(storage, topic, state)
       case
-        sequencing.assign_sequence_number(document.seq, client_id, csn, rsn)
+        sequencing.assign_sequence_number(
+          document.sequence_state,
+          client_id,
+          client_sequence_number,
+          reference_sequence_number,
+        )
       {
-        sequencing.SequenceOk(seq, sn, msn) -> {
-          let message = build(sn, msn)
-          persist_op(storage, topic, sn, message)
-          process.send(reply, MessageAssigned(sn, msn, message))
+        sequencing.SequenceOk(
+          sequence_state,
+          sequence_number,
+          minimum_sequence_number,
+        ) -> {
+          let message = build(sequence_number, minimum_sequence_number)
+          persist_op(storage, topic, sequence_number, message)
+          process.send(
+            reply,
+            MessageAssigned(sequence_number, minimum_sequence_number, message),
+          )
           cache(
             state,
-            Doc(
+            Document(
               ..document,
-              seq: seq,
-              history: doc_state.remember(document, #(sn, message)),
+              sequence_state: sequence_state,
+              history: document_state.remember(document, #(
+                sequence_number,
+                message,
+              )),
             ),
           )
         }
         sequencing.SequenceError(_) -> {
-          process.send(reply, MessageRejected(document.seq.sequence_number))
+          process.send(
+            reply,
+            MessageRejected(document.sequence_state.sequence_number),
+          )
           actor.continue(state)
         }
       }
@@ -1464,99 +1666,147 @@ fn handle(
     SubmitSummary(
       topic,
       client_id,
-      csn,
-      rsn,
+      client_sequence_number,
+      reference_sequence_number,
       contents,
       response_contents,
       handle,
       reply,
     ) -> {
-      let document = doc(storage, topic, state)
+      let document = document(storage, topic, state)
       case
-        sequencing.assign_sequence_number(document.seq, client_id, csn, rsn)
+        sequencing.assign_sequence_number(
+          document.sequence_state,
+          client_id,
+          client_sequence_number,
+          reference_sequence_number,
+        )
       {
-        sequencing.SequenceOk(seq, summary_sn, msn) -> {
-          let response_sn = summary_sn + 1
-          let seq =
-            sequencing.SequenceState(..seq, sequence_number: response_sn)
+        sequencing.SequenceOk(
+          sequence_state,
+          summary_sequence_number,
+          minimum_sequence_number,
+        ) -> {
+          let response_sequence_number = summary_sequence_number + 1
+          let sequence_state =
+            sequencing.SequenceState(
+              ..sequence_state,
+              sequence_number: response_sequence_number,
+            )
           // Durable before acked, matching `SubmitSummaryMessages`. The write
           // order among these three is itself load-bearing — ops, then the
           // summary pointer — so the ack goes after all of them, not between.
-          persist_op(storage, topic, summary_sn, contents)
-          persist_op(storage, topic, response_sn, response_contents)
+          persist_op(storage, topic, summary_sequence_number, contents)
+          persist_op(
+            storage,
+            topic,
+            response_sequence_number,
+            response_contents,
+          )
           case handle {
-            Some(handle) -> persist_summary(storage, topic, handle, summary_sn)
+            Some(handle) ->
+              persist_summary(storage, topic, handle, summary_sequence_number)
             None -> Nil
           }
-          process.send(reply, SummaryAssigned(summary_sn, response_sn, msn))
+          process.send(
+            reply,
+            SummaryAssigned(
+              summary_sequence_number,
+              response_sequence_number,
+              minimum_sequence_number,
+            ),
+          )
           cache(
             state,
-            Doc(
+            Document(
               ..document,
-              seq: seq,
-              history: doc_state.remember_both(
+              sequence_state: sequence_state,
+              history: document_state.remember_both(
                 document,
-                #(summary_sn, contents),
-                #(response_sn, response_contents),
+                #(summary_sequence_number, contents),
+                #(response_sequence_number, response_contents),
               ),
               summary: case handle {
-                Some(handle) -> #(handle, summary_sn)
+                Some(handle) -> #(handle, summary_sequence_number)
                 None -> document.summary
               },
             ),
           )
         }
         sequencing.SequenceError(_) -> {
-          process.send(reply, SummaryRejected(document.seq.sequence_number))
+          process.send(
+            reply,
+            SummaryRejected(document.sequence_state.sequence_number),
+          )
           actor.continue(state)
         }
       }
     }
-    SubmitSummaryMessages(topic, client_id, csn, rsn, build, reply) -> {
-      let document = doc(storage, topic, state)
+    SubmitSummaryMessages(
+      topic,
+      client_id,
+      client_sequence_number,
+      reference_sequence_number,
+      build,
+      reply,
+    ) -> {
+      let document = document(storage, topic, state)
       case
-        sequencing.assign_sequence_number(document.seq, client_id, csn, rsn)
+        sequencing.assign_sequence_number(
+          document.sequence_state,
+          client_id,
+          client_sequence_number,
+          reference_sequence_number,
+        )
       {
-        sequencing.SequenceOk(seq, summary_sn, msn) -> {
-          let response_sn = summary_sn + 1
-          let seq =
-            sequencing.SequenceState(..seq, sequence_number: response_sn)
+        sequencing.SequenceOk(
+          sequence_state,
+          summary_sequence_number,
+          minimum_sequence_number,
+        ) -> {
+          let response_sequence_number = summary_sequence_number + 1
+          let sequence_state =
+            sequencing.SequenceState(
+              ..sequence_state,
+              sequence_number: response_sequence_number,
+            )
           let #(summary_message, response_message, handle) =
             build(
-              summary_sn,
-              response_sn,
-              msn,
+              summary_sequence_number,
+              response_sequence_number,
+              minimum_sequence_number,
               dict.to_list(document.presence),
               document.summary,
             )
-          persist_op(storage, topic, summary_sn, summary_message)
-          persist_op(storage, topic, response_sn, response_message)
+          persist_op(storage, topic, summary_sequence_number, summary_message)
+          persist_op(storage, topic, response_sequence_number, response_message)
           case handle {
-            Some(handle) -> persist_summary(storage, topic, handle, summary_sn)
+            Some(handle) ->
+              persist_summary(storage, topic, handle, summary_sequence_number)
             None -> Nil
           }
           process.send(
             reply,
             SummaryMessagesAssigned(
-              summary_sn,
-              response_sn,
-              msn,
+              summary_sequence_number,
+              response_sequence_number,
+              minimum_sequence_number,
               summary_message,
               response_message,
             ),
           )
           cache(
             state,
-            Doc(
+            Document(
               ..document,
-              seq: seq,
-              history: doc_state.remember_both(
+              sequence_state: sequence_state,
+              history: document_state.remember_both(
                 document,
-                #(summary_sn, summary_message),
-                #(response_sn, response_message),
+                #(summary_sequence_number, summary_message),
+                #(response_sequence_number, response_message),
               ),
               summary: case handle {
-                Some(handle) -> #(handle, summary_sn)
+                Some(handle) -> #(handle, summary_sequence_number)
                 None -> document.summary
               },
             ),
@@ -1565,18 +1815,21 @@ fn handle(
         sequencing.SequenceError(_) -> {
           process.send(
             reply,
-            SummaryMessagesRejected(document.seq.sequence_number),
+            SummaryMessagesRejected(document.sequence_state.sequence_number),
           )
           actor.continue(state)
         }
       }
     }
     Clients(topic, reply) -> {
-      process.send(reply, dict.keys(doc(storage, topic, state).presence))
+      process.send(reply, dict.keys(document(storage, topic, state).presence))
       actor.continue(state)
     }
     Roster(topic, reply) -> {
-      process.send(reply, dict.to_list(doc(storage, topic, state).presence))
+      process.send(
+        reply,
+        dict.to_list(document(storage, topic, state).presence),
+      )
       actor.continue(state)
     }
     Exists(topic, reply) -> {
@@ -1584,32 +1837,50 @@ fn handle(
       actor.continue(state)
     }
     SequenceNumber(topic, reply) -> {
-      process.send(reply, doc(storage, topic, state).seq.sequence_number)
+      process.send(
+        reply,
+        document(storage, topic, state).sequence_state.sequence_number,
+      )
       actor.continue(state)
     }
-    InitializeSummary(topic, handle, sn, reply) -> {
-      let document = doc(storage, topic, state)
-      persist_summary(storage, topic, handle, sn)
+    InitializeSummary(topic, handle, sequence_number, reply) -> {
+      let document = document(storage, topic, state)
+      persist_summary(storage, topic, handle, sequence_number)
       process.send(reply, Nil)
       cache(
         state,
-        Doc(..document, seq: sequencing.from_checkpoint(sn, sn), summary: #(
-          handle,
-          sn,
-        )),
+        Document(
+          ..document,
+          sequence_state: sequencing.from_checkpoint(
+            sequence_number,
+            sequence_number,
+          ),
+          summary: #(handle, sequence_number),
+        ),
       )
     }
-    SetSummary(topic, handle, sn, reply) -> {
-      let document = doc(storage, topic, state)
-      persist_summary(storage, topic, handle, sn)
+    SetSummary(topic, handle, sequence_number, reply) -> {
+      let document = document(storage, topic, state)
+      persist_summary(storage, topic, handle, sequence_number)
       process.send(reply, Nil)
-      cache(state, Doc(..document, summary: #(handle, sn)))
+      cache(state, Document(..document, summary: #(handle, sequence_number)))
     }
-    UpdateClientRsn(topic, client_id, rsn) -> {
-      let document = doc(storage, topic, state)
-      case sequencing.update_client_rsn(document.seq, client_id, rsn) {
+    UpdateClientReferenceSequenceNumber(
+      topic,
+      client_id,
+      reference_sequence_number,
+    ) -> {
+      let document = document(storage, topic, state)
+      case
+        sequencing.update_client_rsn(
+          document.sequence_state,
+          client_id,
+          reference_sequence_number,
+        )
+      {
         Error(_) -> actor.continue(state)
-        Ok(seq) -> cache(state, Doc(..document, seq: seq))
+        Ok(sequence_state) ->
+          cache(state, Document(..document, sequence_state: sequence_state))
       }
     }
     Sweep ->
@@ -1618,7 +1889,7 @@ fn handle(
         // pointing at a dead process. The owner's monitor is only the backstop
         // for the path this cannot cover — a crash.
         True -> {
-          doc_registry.delete(registry, topic)
+          document_registry.delete(registry, topic)
           actor.stop()
         }
         False -> {
@@ -1718,5 +1989,8 @@ fn raw_json(value: String) -> json.Json
 @external(erlang, "floodgate_ffi", "getenv")
 fn getenv(name: String, default: String) -> String
 
-@external(erlang, "floodgate_ffi", "now_seconds")
-fn now_seconds() -> Int
+fn now_seconds() -> Int {
+  timestamp.system_time()
+  |> timestamp.to_unix_seconds_and_nanoseconds
+  |> fn(value) { value.0 }
+}

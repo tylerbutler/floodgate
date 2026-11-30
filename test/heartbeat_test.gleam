@@ -26,16 +26,27 @@ const tenant = "fluid"
 /// `timeout / 2`, so eviction lands within ~300 ms of the last heartbeat.
 const timeout_ms = "200"
 
-pub fn socket_that_stops_heartbeating_is_evicted_and_closed_test() {
-  let doc = "heartbeat-evict"
-  let topic = "document:" <> tenant <> ":" <> doc
+pub fn invalid_heartbeat_configuration_returns_error_test() -> Nil {
+  let backend = memory_store.new() |> should.be_ok
+  setenv("FLOODGATE_HEARTBEAT_TIMEOUT_MS", "1")
+  let outcome = floodgate.start_with_backend(tenant, secret, backend)
+  setenv("FLOODGATE_HEARTBEAT_TIMEOUT_MS", "")
+  let assert Error(_) = outcome
+  Nil
+}
+
+pub fn socket_that_stops_heartbeating_is_evicted_and_closed_test() -> Nil {
+  let document_id = "heartbeat-evict"
+  let topic = "document:" <> tenant <> ":" <> document_id
   let socket_id = "s-heartbeat"
 
   // Read at config time only, so restoring it immediately keeps every other
   // test on the 60 s default.
   setenv("FLOODGATE_HEARTBEAT_TIMEOUT_MS", timeout_ms)
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
   setenv("FLOODGATE_HEARTBEAT_TIMEOUT_MS", "")
 
   let closed = process.new_subject()
@@ -59,12 +70,20 @@ pub fn socket_that_stops_heartbeating_is_evicted_and_closed_test() {
   // A Socket.IO join is the connect_document payload itself, so one frame puts
   // this client in the session roster.
   let token =
-    auth.mint_token(tenant, doc, ["doc:read"], "user-1", secret, now(), 3600)
+    auth.mint_token(
+      tenant,
+      document_id,
+      ["doc:read"],
+      "user-1",
+      secret,
+      now(),
+      3600,
+    )
   let assert Ok(Nil) =
     transport.route_decoded(
       channels,
       socket_id,
-      connect_frame(topic, doc, token),
+      connect_frame(topic, document_id, token),
     )
   // Routing is a cast, so wait for the connect response before observing the
   // roster it was built from.
@@ -78,7 +97,11 @@ pub fn socket_that_stops_heartbeating_is_evicted_and_closed_test() {
   session.clients(document_session, topic) |> should.equal([])
 }
 
-fn connect_frame(topic: String, doc: String, token: String) -> codec.Inbound {
+fn connect_frame(
+  topic: String,
+  document_id: String,
+  token: String,
+) -> codec.Inbound {
   codec.inbound(
     None,
     None,
@@ -86,7 +109,7 @@ fn connect_frame(topic: String, doc: String, token: String) -> codec.Inbound {
     Join,
     dynamic.properties([
       #(dynamic.string("tenantId"), dynamic.string(tenant)),
-      #(dynamic.string("id"), dynamic.string(doc)),
+      #(dynamic.string("id"), dynamic.string(document_id)),
       #(dynamic.string("token"), dynamic.string(token)),
       #(dynamic.string("mode"), dynamic.string("read")),
     ]),

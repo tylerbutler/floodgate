@@ -106,13 +106,15 @@ pub fn github_login_allowed(
     False ->
       case allowlist {
         Some(usernames) ->
-          list.any(usernames, fn(u) { case_insensitive_eq(u, github_username) })
+          list.any(usernames, fn(u) {
+            case_insensitive_equal(u, github_username)
+          })
         None -> False
       }
   }
 }
 
-fn case_insensitive_eq(a: String, b: String) -> Bool {
+fn case_insensitive_equal(a: String, b: String) -> Bool {
   string.lowercase(a) == string.lowercase(b)
 }
 

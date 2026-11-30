@@ -1,12 +1,10 @@
 //// Floodgate admin login page.
 
 import gleam/option.{type Option, None, Some}
-import lustre/attribute.{class, disabled, for, id, placeholder, type_, value}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{
-  a, button, div, form, h1, input, label, p, span, text,
-}
+import lustre/element/html
 import lustre/event
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -63,11 +61,11 @@ pub fn get_pending_submit(model: Model) -> Option(SubmitData) {
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   UpdateEmail(String)
   UpdatePassword(String)
   Submit
-  GitHubLogin
+  GithubLogin
 }
 
 /// Data emitted when form is submitted
@@ -79,8 +77,8 @@ pub type SubmitData {
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     UpdateEmail(email) -> #(Model(..model, email: email), effect.none())
 
     UpdatePassword(password) -> #(
@@ -99,7 +97,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       }
     }
 
-    GitHubLogin -> {
+    GithubLogin -> {
       // Handled by parent
       #(model, effect.none())
     }
@@ -110,87 +108,93 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn view(model: Model, password_auth: Bool) -> Element(Msg) {
-  div([class("auth-page login-page")], [
-    div([class("auth-card")], [
-      h1([class("auth-title")], [text("Sign In")]),
+pub fn view(model: Model, password_authentication: Bool) -> Element(Message) {
+  html.div([attribute.class("auth-page login-page")], [
+    html.div([attribute.class("auth-card")], [
+      html.h1([attribute.class("auth-title")], [html.text("Sign In")]),
       view_error(model.error),
-      case password_auth {
+      case password_authentication {
         True ->
-          form([class("auth-form"), event.on_submit(fn(_) { Submit })], [
-            div([class("form-group")], [
-              label([for("email")], [text("Email")]),
-              input([
-                type_("email"),
-                id("email"),
-                placeholder("you@example.com"),
-                value(model.email),
-                event.on_input(UpdateEmail),
-                attribute.required(True),
+          html.form(
+            [attribute.class("auth-form"), event.on_submit(fn(_) { Submit })],
+            [
+              html.div([attribute.class("form-group")], [
+                html.label([attribute.for("email")], [html.text("Email")]),
+                html.input([
+                  attribute.type_("email"),
+                  attribute.id("email"),
+                  attribute.placeholder("you@example.com"),
+                  attribute.value(model.email),
+                  event.on_input(UpdateEmail),
+                  attribute.required(True),
+                ]),
               ]),
-            ]),
-            div([class("form-group")], [
-              label([for("password")], [text("Password")]),
-              input([
-                type_("password"),
-                id("password"),
-                placeholder("Your password"),
-                value(model.password),
-                event.on_input(UpdatePassword),
-                attribute.required(True),
+              html.div([attribute.class("form-group")], [
+                html.label([attribute.for("password")], [html.text("Password")]),
+                html.input([
+                  attribute.type_("password"),
+                  attribute.id("password"),
+                  attribute.placeholder("Your password"),
+                  attribute.value(model.password),
+                  event.on_input(UpdatePassword),
+                  attribute.required(True),
+                ]),
               ]),
-            ]),
-            button(
-              [
-                type_("submit"),
-                class("btn btn-primary"),
-                disabled(model.loading || model.github_redirecting),
-              ],
-              [
-                case model.loading {
-                  True -> text("Signing in...")
-                  False -> text("Sign In")
-                },
-              ],
-            ),
+              html.button(
+                [
+                  attribute.type_("submit"),
+                  attribute.class("btn btn-primary"),
+                  attribute.disabled(model.loading || model.github_redirecting),
+                ],
+                [
+                  case model.loading {
+                    True -> html.text("Signing in...")
+                    False -> html.text("Sign In")
+                  },
+                ],
+              ),
+            ],
+          )
+        False -> element.none()
+      },
+      case password_authentication {
+        True ->
+          html.div([attribute.class("auth-divider")], [
+            html.span([], [html.text("or")]),
           ])
         False -> element.none()
       },
-      case password_auth {
-        True -> div([class("auth-divider")], [span([], [text("or")])])
-        False -> element.none()
-      },
-      button(
+      html.button(
         [
-          type_("button"),
-          class("btn btn-github"),
-          event.on_click(GitHubLogin),
-          disabled(model.loading || model.github_redirecting),
+          attribute.type_("button"),
+          attribute.class("btn btn-github"),
+          event.on_click(GithubLogin),
+          attribute.disabled(model.loading || model.github_redirecting),
         ],
         [
           case model.github_redirecting {
-            True -> text("Redirecting to GitHub…")
-            False -> text("Sign in with GitHub")
+            True -> html.text("Redirecting to GitHub…")
+            False -> html.text("Sign in with GitHub")
           },
         ],
       ),
       case model.github_redirecting {
         True ->
-          p(
+          html.p(
             [
-              class("auth-footer"),
+              attribute.class("auth-footer"),
               attribute.role("status"),
               attribute.aria_live("polite"),
             ],
-            [text("Taking you to GitHub to sign in…")],
+            [html.text("Taking you to GitHub to sign in…")],
           )
         False -> element.none()
       },
-      case password_auth {
+      case password_authentication {
         True ->
-          p([class("auth-footer")], [
-            text("Don't have an account? "),
-            a([attribute.href("/admin/register")], [text("Register")]),
+          html.p([attribute.class("auth-footer")], [
+            html.text("Don't have an account? "),
+            html.a([attribute.href("/admin/register")], [html.text("Register")]),
           ])
         False -> element.none()
       },
@@ -198,12 +202,14 @@ pub fn view(model: Model, password_auth: Bool) -> Element(Msg) {
   ])
 }
 
-fn view_error(error: Option(String)) -> Element(Msg) {
+fn view_error(error: Option(String)) -> Element(Message) {
   case error {
     Some(message) ->
-      div([class("alert alert-error"), attribute.role("alert")], [
-        span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-        span([class("alert-message")], [text(message)]),
+      html.div([attribute.class("alert alert-error"), attribute.role("alert")], [
+        html.span([attribute.class("alert-icon"), attribute.aria_hidden(True)], [
+          html.text("!"),
+        ]),
+        html.span([attribute.class("alert-message")], [html.text(message)]),
       ])
     None -> element.none()
   }

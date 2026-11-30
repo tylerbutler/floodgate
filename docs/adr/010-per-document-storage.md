@@ -26,7 +26,7 @@ A document was a *row*: every op in one `ops.dets`, every blob in one
 
 ## Decision
 
-**A document is a file.** `floodgate/doc_store` opens one shelf table per
+**A document is a file.** `floodgate/document_store` opens one shelf table per
 document at `{data_dir}/documents/t{hex tenant}/d{hex document id}.dets`,
 holding that document's marker, ops, summary pointer, and commits in one
 tagged key space — one file, one DETS handle, one ETS mirror.
@@ -59,7 +59,7 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    be applied to the tree before anything calls in.
 
 5. **Resolution stays out of the actor.** Open tables are published in a public
-   ETS table via `floodgate/doc_registry` — the same mechanism, generalised over
+   ETS table via `floodgate/document_registry` — the same mechanism, generalised over
    its stored value — so a hit resolves in the calling process with no message
    hop. Only a miss pays the call.
 
@@ -83,7 +83,7 @@ tagged key space — one file, one DETS handle, one ETS mirror.
 - **The evict/use race is safe by construction.** `shelf_ffi` wraps every ETS
   call in `try`/`catch` and returns `TableClosed`, so a caller that resolved a
   handle just before eviction gets an error rather than a crash;
-  `doc_store.with_table` drops the stale row, reopens, and retries once. No lock,
+  `document_store.with_table` drops the stale row, reopens, and retries once. No lock,
   no message hop on the hot path.
 - **Client-supplied ids are contained.** Both path components are hex-encoded:
   reversible (`xxd -r -p` names the document), fixed alphabet, no traversal, no
@@ -92,7 +92,7 @@ tagged key space — one file, one DETS handle, one ETS mirror.
   underneath. Opening is not `let assert`ed, so a bad id cannot take the node
   down.
 - **Unknown-document probes do not open files.**
-  `doc_state.stored_document_exists` is reachable unauthenticated. A missing
+  `document_state.stored_document_exists` is reachable unauthenticated. A missing
   file remains a miss; an existing file may need a marker read to distinguish
   a document from staged objects. The open-file cap still applies.
 
@@ -112,7 +112,7 @@ tagged key space — one file, one DETS handle, one ETS mirror.
   objects have their own storage lifetime.
 - **Legacy objects remain readable.** The old shared `objects.dets` remains a
   read-only fallback for the exact namespace key. New tenant-shared blobs and
-  trees use the existing namespaced `doc_store` files. There is no unrestricted
+  trees use the existing namespaced `document_store` files. There is no unrestricted
   tenant fallback for client-supplied commit SHAs.
 - **No migration for ops/summaries/markers.** Their shared tables are gone; a
   pre-split data directory reads back empty. Accepted deliberately — there is no
@@ -167,7 +167,7 @@ and extends the recovered head. See the README for its command.
 ADR-005 recorded as known risk 2 that *"cross-restart durability is not
 unit-tested — the `store.Backend` closure interface has no `close()`, so a
 close-then-reopen cannot be driven cleanly in a test."* Per-document tables give
-a real close hook: `store_backend_test.doc_store_reopens_evicted_documents_test`
+a real close hook: `store_backend_test.document_store_reopens_evicted_documents_test`
 drives write → evict → read through the open-file cap, deterministically and
 without sleeping, and fails if the cap is disabled.
 
@@ -203,4 +203,4 @@ motivations.
 
 The lifecycle already exists. **Rejected:** the read-only REST paths open tables
 for documents that never get an actor, so that would leak exactly the documents
-nobody is collaborating on. One timer in `doc_store` covers both.
+nobody is collaborating on. One timer in `document_store` covers both.

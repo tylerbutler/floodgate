@@ -9,7 +9,7 @@
 //// queued behind a disconnect finds no tracking ref and cannot resurrect a
 //// presence the socket already gave up.
 ////
-//// The Fluid client roster in `floodgate/doc_state` (`Doc.presence`) is a
+//// The Fluid client roster in `floodgate/document_state` (`Document.presence`) is a
 //// different concern with an unfortunately similar name: that is the audience
 //// behind Fluid join/leave *signals*, this is the Phoenix presence lane.
 
@@ -57,7 +57,7 @@ pub const reserved_meta_fields = [
 pub type Push =
   fn(String, String, String, json.Json) -> Nil
 
-pub type Msg {
+pub type Message {
   Join(client_id: String, topic: String, key: String, meta: json.Json)
   /// `topic` is carried even though a tracked session already knows its own,
   /// because the `not_joined` rejection has to be pushed to a topic the socket
@@ -80,22 +80,22 @@ type State {
 }
 
 /// Allocate a fresh name for a presence worker.
-pub fn new_name() -> process.Name(Msg) {
+pub fn new_name() -> process.Name(Message) {
   process.new_name("floodgate_presence_worker")
 }
 
 /// The handle for a worker registered under `name`. Valid before the actor
 /// starts and across restarts, which is what lets `document_channel` capture it
 /// while the supervision tree is still being built.
-pub fn from_name(name: process.Name(Msg)) -> Subject(Msg) {
+pub fn from_name(name: process.Name(Message)) -> Subject(Message) {
   process.named_subject(name)
 }
 
 pub fn start_named(
-  name: process.Name(Msg),
+  name: process.Name(Message),
   presence: presence.Presence,
   push: Push,
-) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
+) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   actor.new(State(presence:, push:, tracked: dict.new()))
   |> actor.on_message(handle)
   |> actor.named(name)
@@ -103,16 +103,16 @@ pub fn start_named(
 }
 
 pub fn child_spec(
-  name: process.Name(Msg),
+  name: process.Name(Message),
   presence: presence.Presence,
   push: Push,
-) -> supervision.ChildSpecification(Subject(Msg)) {
+) -> supervision.ChildSpecification(Subject(Message)) {
   supervision.worker(fn() { start_named(name, presence, push) })
 }
 
 /// Register this connection's presence: snapshot, then track.
 pub fn join(
-  worker: Subject(Msg),
+  worker: Subject(Message),
   client_id: String,
   topic: String,
   key: String,
@@ -123,7 +123,7 @@ pub fn join(
 
 /// Replace this connection's metadata, keeping its topic and key.
 pub fn update(
-  worker: Subject(Msg),
+  worker: Subject(Message),
   client_id: String,
   topic: String,
   meta: json.Json,
@@ -133,12 +133,12 @@ pub fn update(
 
 /// Drop this connection's presence. A connection with none is a silent no-op —
 /// a duplicate leave, or one racing the socket's own cleanup, must not error.
-pub fn leave(worker: Subject(Msg), client_id: String) -> Nil {
+pub fn leave(worker: Subject(Message), client_id: String) -> Nil {
   process.send(worker, Leave(client_id:))
 }
 
 /// Drop presence because the socket went away. Same no-op contract as `leave`.
-pub fn cleanup(worker: Subject(Msg), client_id: String) -> Nil {
+pub fn cleanup(worker: Subject(Message), client_id: String) -> Nil {
   process.send(worker, Cleanup(client_id:))
 }
 
@@ -151,7 +151,7 @@ pub fn error(code: String, message: String) -> json.Json {
   ])
 }
 
-fn handle(state: State, msg: Msg) -> actor.Next(State, Msg) {
+fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
     Join(client_id:, topic:, key:, meta:) ->
       case dict.get(state.tracked, client_id) {
@@ -234,7 +234,7 @@ fn handle(state: State, msg: Msg) -> actor.Next(State, Msg) {
 }
 
 /// Drop a session from beryl and from the ref map.
-fn untracked(state: State, client_id: String) -> actor.Next(State, Msg) {
+fn untracked(state: State, client_id: String) -> actor.Next(State, Message) {
   // `untrack_all` rather than `untrack(ref)`: it clears the session on every
   // topic, so it stays correct if a socket ever tracks more than one.
   let _ = presence.untrack_all(state.presence, client_id)

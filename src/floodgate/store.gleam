@@ -16,9 +16,13 @@
 import floodgate/admin_auth.{type AdminSession, type AdminUser}
 import gleam/bit_array
 import gleam/crypto
+import gleam/erlang/atom
+import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/otp/actor
 import gleam/otp/static_supervisor
+import gleam/result
 import gleam/string
 
 /// A tenant without its secrets — the shape returned by list/get, matching
@@ -39,6 +43,12 @@ pub type TenantSlot {
   Slot2
 }
 
+/// A missing key is distinct from a failed storage operation.
+pub type ReadError {
+  NotFound
+  Unavailable
+}
+
 pub type Backend {
   Backend(
     /// Add whatever processes this backend needs to the runtime's supervision
@@ -49,42 +59,43 @@ pub type Backend {
     /// type, which differs per backend; a transform erases that difference
     /// without giving up the supervisor's type safety at the `add` site.
     supervise: fn(static_supervisor.Builder) -> static_supervisor.Builder,
-    open: fn() -> Nil,
+    open: fn() -> Result(Nil, Nil),
     put_document: fn(String) -> Result(Nil, Nil),
-    has_document: fn(String) -> Bool,
+    has_document: fn(String) -> Result(Bool, Nil),
     put_op: fn(String, Int, String) -> Result(Nil, Nil),
-    get_ops: fn(String) -> List(#(Int, String)),
+    get_ops: fn(String) -> Result(List(#(Int, String)), Nil),
     put_summary: fn(String, String, Int) -> Result(Nil, Nil),
-    get_summary: fn(String) -> Result(#(String, Int), Nil),
+    get_summary: fn(String) -> Result(#(String, Int), ReadError),
     /// The Git adapter chooses the key namespace: document topic for commits,
     /// tenant for shared blobs and trees.
     put_object: fn(String, String, String) -> Result(Nil, Nil),
-    get_object: fn(String, String) -> Result(String, Nil),
+    get_object: fn(String, String) -> Result(String, ReadError),
     put_ref: fn(String, String, String) -> Result(Nil, Nil),
     create_ref: fn(String, String, String) -> Result(Bool, Nil),
     delete_ref: fn(String, String) -> Result(Nil, Nil),
-    get_ref: fn(String, String) -> Result(String, Nil),
-    list_refs: fn(String) -> List(#(String, String)),
-    create_tenant: fn(String) -> TenantWithSecrets,
-    get_tenant: fn(String) -> Result(TenantInfo, Nil),
-    get_tenant_secrets: fn(String) -> Result(#(String, String), Nil),
-    regenerate_tenant_secret: fn(String, TenantSlot) -> Result(String, Nil),
-    register_tenant: fn(String, String) -> Nil,
-    unregister_tenant: fn(String) -> Nil,
-    tenant_exists: fn(String) -> Bool,
-    list_tenants: fn() -> List(TenantInfo),
+    get_ref: fn(String, String) -> Result(String, ReadError),
+    list_refs: fn(String) -> Result(List(#(String, String)), Nil),
+    create_tenant: fn(String) -> Result(TenantWithSecrets, Nil),
+    get_tenant: fn(String) -> Result(TenantInfo, ReadError),
+    get_tenant_secrets: fn(String) -> Result(#(String, String), ReadError),
+    regenerate_tenant_secret: fn(String, TenantSlot) ->
+      Result(String, ReadError),
+    register_tenant: fn(String, String) -> Result(Nil, Nil),
+    unregister_tenant: fn(String) -> Result(Nil, Nil),
+    tenant_exists: fn(String) -> Result(Bool, Nil),
+    list_tenants: fn() -> Result(List(TenantInfo), Nil),
     /// Admin users/sessions for the GitHub-OAuth-backed admin UI session —
     /// see `floodgate/admin_auth` for the pure construction/decision logic and
     /// `floodgate.gleam`'s OAuth callback handling for how these are called.
     /// Keyed by GitHub's own numeric user id (see `AdminUser.id`'s doc
     /// comment), so there is no separate reverse-index table the way
     /// `tenants` needs none either.
-    put_admin_user: fn(AdminUser) -> Nil,
-    get_admin_user: fn(String) -> Result(AdminUser, Nil),
-    admin_user_count: fn() -> Int,
-    put_admin_session: fn(AdminSession) -> Nil,
-    get_admin_session: fn(String) -> Result(AdminSession, Nil),
-    delete_admin_session: fn(String) -> Nil,
+    put_admin_user: fn(AdminUser) -> Result(Nil, Nil),
+    get_admin_user: fn(String) -> Result(AdminUser, ReadError),
+    admin_user_count: fn() -> Result(Int, Nil),
+    put_admin_session: fn(AdminSession) -> Result(Nil, Nil),
+    get_admin_session: fn(String) -> Result(AdminSession, ReadError),
+    delete_admin_session: fn(String) -> Result(Nil, Nil),
   )
 }
 
@@ -96,8 +107,65 @@ pub fn supervise(
   backend.supervise(builder)
 }
 
-pub fn open(backend: Backend) -> Nil {
+pub fn open(backend: Backend) -> Result(Nil, Nil) {
   backend.open()
+}
+
+/// Start a runtime tree without letting a failed `start_link` kill its caller.
+///
+/// The returned pid owns the tree's lifetime. It traps exits in its own
+/// process, never in the caller, and shuts the tree down when its caller exits.
+/// A failed initialization exits normally after returning a typed error.
+pub fn start_supervisor(
+  builder: static_supervisor.Builder,
+) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
+  start_owned(fn() { static_supervisor.start(builder) })
+}
+
+/// Isolate linked component startup and tie its lifetime to this caller.
+///
+/// The initializer runs with trapped exits in a separate owner, not the caller.
+/// Other lifetime-owned components started there also stop if initialization
+/// fails normally. On success, the returned pid is the lifetime owner's pid.
+pub fn start_owned(
+  initialise: fn() -> Result(actor.Started(data), actor.StartError),
+) -> Result(actor.Started(data), actor.StartError) {
+  let parent = process.self()
+  actor.new_with_initialiser(10_000, fn(_self) {
+    process.trap_exits(True)
+    use started <- result.try(initialise() |> result.map_error(string.inspect))
+    let selector =
+      process.new_selector()
+      |> process.select_trapped_exits(fn(exit) { exit })
+    actor.initialised(started.pid)
+    |> actor.selecting(selector)
+    |> actor.returning(started.data)
+    |> Ok
+  })
+  |> actor.on_message(fn(child, exit) {
+    case exit.pid == child {
+      True ->
+        case exit.reason {
+          process.Normal -> actor.stop()
+          process.Killed | process.Abnormal(_) ->
+            actor.stop_abnormal(
+              "Owned component exited: " <> string.inspect(exit.reason),
+            )
+        }
+      False -> {
+        process.unlink(child)
+        process.send_abnormal_exit(child, atom.create("shutdown"))
+        case exit.pid == parent {
+          True -> actor.stop()
+          False ->
+            actor.stop_abnormal(
+              "Linked component exited: " <> string.inspect(exit.reason),
+            )
+        }
+      }
+    }
+  })
+  |> actor.start
 }
 
 /// The prefix every document topic carries. Also the Phoenix channel topic
@@ -115,7 +183,7 @@ pub fn put_document(backend: Backend, topic: String) -> Result(Nil, Nil) {
   backend.put_document(topic)
 }
 
-pub fn has_document(backend: Backend, topic: String) -> Bool {
+pub fn has_document(backend: Backend, topic: String) -> Result(Bool, Nil) {
   backend.has_document(topic)
 }
 
@@ -129,9 +197,12 @@ pub fn put_op(
 }
 
 /// Operations are always returned in sequence order, independent of backend.
-pub fn get_ops(backend: Backend, topic: String) -> List(#(Int, String)) {
+pub fn get_ops(
+  backend: Backend,
+  topic: String,
+) -> Result(List(#(Int, String)), Nil) {
   backend.get_ops(topic)
-  |> list.sort(fn(left, right) { int.compare(left.0, right.0) })
+  |> result.map(list.sort(_, fn(left, right) { int.compare(left.0, right.0) }))
 }
 
 pub fn put_summary(
@@ -143,12 +214,12 @@ pub fn put_summary(
   backend.put_summary(topic, handle, sequence_number)
 }
 
-/// The latest summary pointer, `#(handle, sequence_number)`, or `Error(Nil)`
-/// when the document has never been summarized.
+/// The latest summary pointer, or `NotFound` when it has never been summarized.
+/// Storage failures and malformed stored pointers return `Unavailable`.
 pub fn get_summary(
   backend: Backend,
   topic: String,
-) -> Result(#(String, Int), Nil) {
+) -> Result(#(String, Int), ReadError) {
   backend.get_summary(topic)
 }
 
@@ -165,7 +236,7 @@ pub fn get_object(
   backend: Backend,
   topic: String,
   sha: String,
-) -> Result(String, Nil) {
+) -> Result(String, ReadError) {
   backend.get_object(topic, sha)
 }
 
@@ -193,7 +264,7 @@ pub fn get_ref(
   backend: Backend,
   tenant: String,
   ref: String,
-) -> Result(String, Nil) {
+) -> Result(String, ReadError) {
   backend.get_ref(tenant, ref)
 }
 
@@ -206,9 +277,14 @@ pub fn delete_ref(
 }
 
 /// References are always returned in path order, independent of backend.
-pub fn list_refs(backend: Backend, tenant: String) -> List(#(String, String)) {
+pub fn list_refs(
+  backend: Backend,
+  tenant: String,
+) -> Result(List(#(String, String)), Nil) {
   backend.list_refs(tenant)
-  |> list.sort(fn(left, right) { string.compare(left.0, right.0) })
+  |> result.map(
+    list.sort(_, fn(left, right) { string.compare(left.0, right.0) }),
+  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -217,12 +293,18 @@ pub fn list_refs(backend: Backend, tenant: String) -> List(#(String, String)) {
 
 /// Create a tenant with a server-generated id and two server-generated
 /// secrets, matching levee's `Auth.TenantSecrets.create_tenant/1`.
-pub fn create_tenant(backend: Backend, name: String) -> TenantWithSecrets {
+pub fn create_tenant(
+  backend: Backend,
+  name: String,
+) -> Result(TenantWithSecrets, Nil) {
   backend.create_tenant(name)
 }
 
 /// Tenant info (id, name) without secrets — the shape the list endpoint uses.
-pub fn get_tenant(backend: Backend, id: String) -> Result(TenantInfo, Nil) {
+pub fn get_tenant(
+  backend: Backend,
+  id: String,
+) -> Result(TenantInfo, ReadError) {
   backend.get_tenant(id)
 }
 
@@ -231,7 +313,7 @@ pub fn get_tenant(backend: Backend, id: String) -> Result(TenantInfo, Nil) {
 pub fn get_tenant_secrets(
   backend: Backend,
   id: String,
-) -> Result(#(String, String), Nil) {
+) -> Result(#(String, String), ReadError) {
   backend.get_tenant_secrets(id)
 }
 
@@ -241,7 +323,7 @@ pub fn regenerate_tenant_secret(
   backend: Backend,
   id: String,
   slot: TenantSlot,
-) -> Result(String, Nil) {
+) -> Result(String, ReadError) {
   backend.regenerate_tenant_secret(id, slot)
 }
 
@@ -250,7 +332,11 @@ pub fn regenerate_tenant_secret(
 /// slot 1; slot 2 is freshly generated. Matches levee's
 /// `Auth.TenantSecrets.register_tenant/2` shape — see `ensure_startup_tenant`
 /// for the idempotent seed most callers want instead.
-pub fn register_tenant(backend: Backend, id: String, secret: String) -> Nil {
+pub fn register_tenant(
+  backend: Backend,
+  id: String,
+  secret: String,
+) -> Result(Nil, Nil) {
   backend.register_tenant(id, secret)
 }
 
@@ -258,18 +344,20 @@ pub fn register_tenant(backend: Backend, id: String, secret: String) -> Nil {
 /// tenant's id/name/secrets, never touches documents, ops, summaries, or git
 /// objects stored under that tenant id — matching levee's
 /// `Auth.TenantSecrets.unregister_tenant/1`, which does not cascade either.
-pub fn unregister_tenant(backend: Backend, id: String) -> Nil {
+pub fn unregister_tenant(backend: Backend, id: String) -> Result(Nil, Nil) {
   backend.unregister_tenant(id)
 }
 
-pub fn tenant_exists(backend: Backend, id: String) -> Bool {
+pub fn tenant_exists(backend: Backend, id: String) -> Result(Bool, Nil) {
   backend.tenant_exists(id)
 }
 
 /// All tenants (id, name), independent of backend order.
-pub fn list_tenants(backend: Backend) -> List(TenantInfo) {
+pub fn list_tenants(backend: Backend) -> Result(List(TenantInfo), Nil) {
   backend.list_tenants()
-  |> list.sort(fn(left, right) { string.compare(left.id, right.id) })
+  |> result.map(
+    list.sort(_, fn(left, right) { string.compare(left.id, right.id) }),
+  )
 }
 
 /// Idempotently seed the startup tenant from `FLOODGATE_TENANT_ID` /
@@ -292,10 +380,11 @@ pub fn ensure_startup_tenant(
   backend: Backend,
   tenant_id: String,
   jwt_secret: String,
-) -> Nil {
+) -> Result(Nil, Nil) {
   case tenant_exists(backend, tenant_id) {
-    True -> Nil
-    False -> register_tenant(backend, tenant_id, jwt_secret)
+    Ok(True) -> Ok(Nil)
+    Error(Nil) -> Error(Nil)
+    Ok(False) -> register_tenant(backend, tenant_id, jwt_secret)
   }
 }
 
@@ -320,7 +409,7 @@ pub fn generate_tenant_secret() -> String {
 
 /// Persist an admin user, keyed by `user.id` (GitHub's own numeric user id) —
 /// overwrites any existing row for that id.
-pub fn put_admin_user(backend: Backend, user: AdminUser) -> Nil {
+pub fn put_admin_user(backend: Backend, user: AdminUser) -> Result(Nil, Nil) {
   backend.put_admin_user(user)
 }
 
@@ -328,18 +417,21 @@ pub fn put_admin_user(backend: Backend, user: AdminUser) -> Nil {
 pub fn get_admin_user(
   backend: Backend,
   github_id: String,
-) -> Result(AdminUser, Nil) {
+) -> Result(AdminUser, ReadError) {
   backend.get_admin_user(github_id)
 }
 
 /// How many admin users are registered.
-pub fn admin_user_count(backend: Backend) -> Int {
+pub fn admin_user_count(backend: Backend) -> Result(Int, Nil) {
   backend.admin_user_count()
 }
 
 /// Persist an admin session, keyed by `session.id` (the opaque bearer
 /// token/cookie value) — overwrites any existing row for that id.
-pub fn put_admin_session(backend: Backend, session: AdminSession) -> Nil {
+pub fn put_admin_session(
+  backend: Backend,
+  session: AdminSession,
+) -> Result(Nil, Nil) {
   backend.put_admin_session(session)
 }
 
@@ -350,11 +442,14 @@ pub fn put_admin_session(backend: Backend, session: AdminSession) -> Nil {
 pub fn get_admin_session(
   backend: Backend,
   session_id: String,
-) -> Result(AdminSession, Nil) {
+) -> Result(AdminSession, ReadError) {
   backend.get_admin_session(session_id)
 }
 
 /// Delete an admin session — logout, or an operator revoking access.
-pub fn delete_admin_session(backend: Backend, session_id: String) -> Nil {
+pub fn delete_admin_session(
+  backend: Backend,
+  session_id: String,
+) -> Result(Nil, Nil) {
   backend.delete_admin_session(session_id)
 }

@@ -5,18 +5,25 @@
 %% all parent directories of the given path, so join a sentinel child to make
 %% the whole `Dir` chain exist.
 ensure_dir(Dir) ->
-  ok = filelib:ensure_dir(filename:join(Dir, "shelf")),
-  nil.
+  case filelib:ensure_dir(filename:join(Dir, "shelf")) of
+    ok -> {ok, nil};
+    {error, Reason} ->
+      {error, unicode:characters_to_binary(file:format_error(Reason))}
+  end.
 
 %% Whether a document's DETS file is already on disk. Used to answer "does this
-%% document exist" without opening it — see floodgate/doc_store:exists, which is
+%% document exist" without opening it — see floodgate/document_store:exists, which is
 %% reachable from unauthenticated REST paths.
 file_exists(Path) ->
-  filelib:is_regular(Path).
+  case file:read_file_info(Path) of
+    {ok, Info} when element(3, Info) =:= regular -> {ok, true};
+    {ok, _Info} -> {error, nil};
+    {error, enoent} -> {ok, false};
+    {error, _Reason} -> {error, nil}
+  end.
 
-%% A document table that could not be opened means reads miss and writes are
-%% dropped for that one document, which is silent otherwise. Hex-encoded paths
-%% cannot escape the data directory, so this is a disk-level problem.
+%% Log document table acquisition failures; the caller also returns an error.
+%% Hex-encoded paths cannot escape the data directory.
 log_open_failure(Topic, Path) ->
   logger:warning("floodgate: could not open document table for ~ts at ~ts", [Topic, Path]),
   nil.

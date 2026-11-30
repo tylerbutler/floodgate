@@ -9,49 +9,57 @@ import gleeunit/should
 /// A fresh, unique on-disk data directory so each run starts from empty DETS
 /// (shelf persists via WriteThrough, so reused dirs would leak state between
 /// runs). Lives under build/, which is gitignored and cleaned by `gleam clean`.
-fn unique_dir() -> String {
+fn unique_directory() -> String {
   "build/floodgate_tenant_test/"
   <> { crypto.strong_random_bytes(8) |> bit_array.base16_encode }
 }
 
-pub fn shelf_backend_satisfies_tenant_boundary_test() {
-  assert_tenant_backend_contract(shelf_store.new(unique_dir()))
+pub fn shelf_backend_satisfies_tenant_boundary_test() -> Nil {
+  assert_tenant_backend_contract({
+    shelf_store.new(unique_directory()) |> should.be_ok
+  })
 }
 
-pub fn memory_backend_satisfies_tenant_boundary_test() {
-  assert_tenant_backend_contract(memory_store.new())
+pub fn memory_backend_satisfies_tenant_boundary_test() -> Nil {
+  assert_tenant_backend_contract({ memory_store.new() |> should.be_ok })
 }
 
 /// The same contract, run against both backends, matching
 /// `store_backend_test.assert_backend_contract`'s pattern for documents/ops.
 fn assert_tenant_backend_contract(backend: store.Backend) -> Nil {
   // Unknown tenants report absence consistently across every read path.
-  store.get_tenant(backend, "no-such-tenant") |> should.equal(Error(Nil))
+  store.get_tenant(backend, "no-such-tenant")
+  |> should.equal(Error(store.NotFound))
   store.get_tenant_secrets(backend, "no-such-tenant")
-  |> should.equal(Error(Nil))
-  store.tenant_exists(backend, "no-such-tenant") |> should.be_false
+  |> should.equal(Error(store.NotFound))
+  { store.tenant_exists(backend, "no-such-tenant") |> should.be_ok }
+  |> should.be_false
   store.regenerate_tenant_secret(backend, "no-such-tenant", store.Slot1)
-  |> should.equal(Error(Nil))
+  |> should.equal(Error(store.NotFound))
 
   // Create: server-generated id, both secrets populated, name is what the
   // caller asked for — matching levee's `Auth.TenantSecrets.create_tenant/1`.
-  let tenant = store.create_tenant(backend, "Acme Co")
+  let tenant = {
+    store.create_tenant(backend, "Acme Co") |> should.be_ok
+  }
   tenant.name |> should.equal("Acme Co")
   { tenant.id != "" } |> should.be_true
   { tenant.secret1 != "" } |> should.be_true
   { tenant.secret2 != "" } |> should.be_true
   { tenant.secret1 != tenant.secret2 } |> should.be_true
 
-  store.tenant_exists(backend, tenant.id) |> should.be_true
+  { store.tenant_exists(backend, tenant.id) |> should.be_ok } |> should.be_true
   store.get_tenant(backend, tenant.id)
   |> should.equal(Ok(store.TenantInfo(id: tenant.id, name: "Acme Co")))
   store.get_tenant_secrets(backend, tenant.id)
   |> should.equal(Ok(#(tenant.secret1, tenant.secret2)))
 
   // List never carries secrets, and includes every registered tenant.
-  let other = store.create_tenant(backend, "Widgets Inc")
+  let other = {
+    store.create_tenant(backend, "Widgets Inc") |> should.be_ok
+  }
   let names =
-    store.list_tenants(backend)
+    { store.list_tenants(backend) |> should.be_ok }
     |> list.map(fn(info) { info.name })
   names |> list.contains("Acme Co") |> should.be_true
   names |> list.contains("Widgets Inc") |> should.be_true
@@ -71,7 +79,10 @@ fn assert_tenant_backend_contract(backend: store.Backend) -> Nil {
 
   // `register_tenant` is the explicit-id/secret path (startup env seeding):
   // the given secret becomes slot 1, slot 2 is freshly generated.
-  store.register_tenant(backend, "explicit-tenant", "explicit-secret")
+  {
+    store.register_tenant(backend, "explicit-tenant", "explicit-secret")
+    |> should.be_ok
+  }
   store.get_tenant_secrets(backend, "explicit-tenant")
   |> should.equal(
     Ok(#("explicit-secret", read_secret2(backend, "explicit-tenant"))),
@@ -82,11 +93,11 @@ fn assert_tenant_backend_contract(backend: store.Backend) -> Nil {
   )
 
   // Unregister forgets the tenant, and only the tenant.
-  store.unregister_tenant(backend, tenant.id)
-  store.tenant_exists(backend, tenant.id) |> should.be_false
-  store.get_tenant(backend, tenant.id) |> should.equal(Error(Nil))
+  { store.unregister_tenant(backend, tenant.id) |> should.be_ok }
+  { store.tenant_exists(backend, tenant.id) |> should.be_ok } |> should.be_false
+  store.get_tenant(backend, tenant.id) |> should.equal(Error(store.NotFound))
   // The other tenant this contract created is unaffected.
-  store.tenant_exists(backend, other.id) |> should.be_true
+  { store.tenant_exists(backend, other.id) |> should.be_ok } |> should.be_true
 }
 
 /// Read back whatever a previous call generated for a tenant's slot 2, so a
@@ -99,9 +110,13 @@ fn read_secret2(backend: store.Backend, id: String) -> String {
 /// Tenant deletion must not cascade to documents, matching levee's
 /// `Auth.TenantSecrets.unregister_tenant/1`, which only forgets the tenant's
 /// own row — never touches `Levee.Documents.*`.
-pub fn unregister_tenant_does_not_delete_documents_test() {
-  let backend = memory_store.new()
-  let tenant = store.create_tenant(backend, "Doomed Co")
+pub fn unregister_tenant_does_not_delete_documents_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
+  let tenant = {
+    store.create_tenant(backend, "Doomed Co") |> should.be_ok
+  }
   let topic = "document:" <> tenant.id <> ":doc-1"
 
   let assert Ok(Nil) = store.put_document(backend, topic)
@@ -111,14 +126,15 @@ pub fn unregister_tenant_does_not_delete_documents_test() {
   let assert Ok(Nil) =
     store.put_ref(backend, tenant.id, "refs/heads/main", "obj-sha")
 
-  store.unregister_tenant(backend, tenant.id)
+  { store.unregister_tenant(backend, tenant.id) |> should.be_ok }
 
-  store.tenant_exists(backend, tenant.id) |> should.be_false
-  store.has_document(backend, topic) |> should.be_true
-  store.get_ops(backend, topic) |> should.equal([#(1, "first-op")])
+  { store.tenant_exists(backend, tenant.id) |> should.be_ok } |> should.be_false
+  { store.has_document(backend, topic) |> should.be_ok } |> should.be_true
+  { store.get_ops(backend, topic) |> should.be_ok }
+  |> should.equal([#(1, "first-op")])
   store.get_object(backend, tenant.id, "obj-sha")
   |> should.equal(Ok("obj-body"))
-  store.list_refs(backend, tenant.id)
+  { store.list_refs(backend, tenant.id) |> should.be_ok }
   |> should.equal([#("refs/heads/main", "obj-sha")])
 }
 
@@ -128,10 +144,15 @@ pub fn unregister_tenant_does_not_delete_documents_test() {
 // shelf backend across a restart.
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn ensure_startup_tenant_creates_when_absent_test() {
-  let backend = memory_store.new()
-  store.tenant_exists(backend, "fluid") |> should.be_false
-  store.ensure_startup_tenant(backend, "fluid", "startup-secret")
+pub fn ensure_startup_tenant_creates_when_absent_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
+  { store.tenant_exists(backend, "fluid") |> should.be_ok } |> should.be_false
+  {
+    store.ensure_startup_tenant(backend, "fluid", "startup-secret")
+    |> should.be_ok
+  }
   store.get_tenant_secrets(backend, "fluid")
   |> should.equal(Ok(#("startup-secret", read_secret2(backend, "fluid"))))
 }
@@ -142,9 +163,14 @@ pub fn ensure_startup_tenant_creates_when_absent_test() {
 /// registered, including any rotation the admin API already applied. This is
 /// the exact idempotent-seed contract `store.ensure_startup_tenant`'s doc
 /// comment describes.
-pub fn ensure_startup_tenant_is_idempotent_test() {
-  let backend = memory_store.new()
-  store.ensure_startup_tenant(backend, "fluid", "first-secret")
+pub fn ensure_startup_tenant_is_idempotent_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
+  {
+    store.ensure_startup_tenant(backend, "fluid", "first-secret")
+    |> should.be_ok
+  }
   let assert Ok(#(secret1_after_first, secret2_after_first)) =
     store.get_tenant_secrets(backend, "fluid")
   secret1_after_first |> should.equal("first-secret")
@@ -155,7 +181,10 @@ pub fn ensure_startup_tenant_is_idempotent_test() {
   { rotated_secret2 != secret2_after_first } |> should.be_true
 
   // A later boot with a changed env var must not touch what is already there.
-  store.ensure_startup_tenant(backend, "fluid", "second-secret")
+  {
+    store.ensure_startup_tenant(backend, "fluid", "second-secret")
+    |> should.be_ok
+  }
   store.get_tenant_secrets(backend, "fluid")
   |> should.equal(Ok(#("first-secret", rotated_secret2)))
 }
@@ -164,20 +193,29 @@ pub fn ensure_startup_tenant_is_idempotent_test() {
 /// to it — across a process restart, simulated by re-opening the same data
 /// directory. This is what makes `ensure_startup_tenant` safe to call on
 /// every boot without clobbering an admin-rotated secret.
-pub fn shelf_backend_persists_startup_tenant_across_restart_test() {
-  let dir = unique_dir()
-  let backend = shelf_store.new(dir)
-  store.ensure_startup_tenant(backend, "fluid", "boot-secret")
+pub fn shelf_backend_persists_startup_tenant_across_restart_test() -> Nil {
+  let directory = unique_directory()
+  let backend = {
+    shelf_store.new(directory) |> should.be_ok
+  }
+  {
+    store.ensure_startup_tenant(backend, "fluid", "boot-secret") |> should.be_ok
+  }
   let assert Ok(rotated) =
     store.regenerate_tenant_secret(backend, "fluid", store.Slot2)
 
   // "Restart": open a fresh backend value over the same directory.
-  let restarted = shelf_store.new(dir)
+  let restarted = {
+    shelf_store.new(directory) |> should.be_ok
+  }
   store.get_tenant_secrets(restarted, "fluid")
   |> should.equal(Ok(#("boot-secret", rotated)))
 
   // A boot-time seed call after the restart must still be a no-op.
-  store.ensure_startup_tenant(restarted, "fluid", "a-different-secret")
+  {
+    store.ensure_startup_tenant(restarted, "fluid", "a-different-secret")
+    |> should.be_ok
+  }
   store.get_tenant_secrets(restarted, "fluid")
   |> should.equal(Ok(#("boot-secret", rotated)))
 }
@@ -185,19 +223,25 @@ pub fn shelf_backend_persists_startup_tenant_across_restart_test() {
 /// The shelf backend's tenant table is durable in the same way as its
 /// document tables: a full tenant lifecycle (create, rotate, list) survives a
 /// reopen of the same directory.
-pub fn shelf_backend_persists_tenant_lifecycle_across_restart_test() {
-  let dir = unique_dir()
-  let backend = shelf_store.new(dir)
-  let tenant = store.create_tenant(backend, "Persisted Co")
+pub fn shelf_backend_persists_tenant_lifecycle_across_restart_test() -> Nil {
+  let directory = unique_directory()
+  let backend = {
+    shelf_store.new(directory) |> should.be_ok
+  }
+  let tenant = {
+    store.create_tenant(backend, "Persisted Co") |> should.be_ok
+  }
   let assert Ok(new_secret1) =
     store.regenerate_tenant_secret(backend, tenant.id, store.Slot1)
 
-  let reopened = shelf_store.new(dir)
+  let reopened = {
+    shelf_store.new(directory) |> should.be_ok
+  }
   store.get_tenant(reopened, tenant.id)
   |> should.equal(Ok(store.TenantInfo(id: tenant.id, name: "Persisted Co")))
   store.get_tenant_secrets(reopened, tenant.id)
   |> should.equal(Ok(#(new_secret1, tenant.secret2)))
-  store.list_tenants(reopened)
+  { store.list_tenants(reopened) |> should.be_ok }
   |> list.map(fn(info) { info.id })
   |> list.contains(tenant.id)
   |> should.be_true

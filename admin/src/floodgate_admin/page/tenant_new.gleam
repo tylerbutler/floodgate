@@ -2,12 +2,10 @@
 
 import gleam/option.{type Option, None, Some}
 import gleam/string
-import lustre/attribute.{class, disabled, for, id, placeholder, type_, value}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{
-  a, button, div, form, h1, input, label, p, span, text,
-}
+import lustre/element/html
 import lustre/event
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -44,7 +42,7 @@ pub fn get_pending_submit(model: Model) -> Option(String) {
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   UpdateName(String)
   Submit
 }
@@ -53,16 +51,16 @@ pub type Msg {
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     UpdateName(name) -> #(Model(..model, name: name), effect.none())
 
     Submit -> {
       // Ignore repeat submits while a tenant create is already in flight, so a
-      // double-click can't create two tenants.
+      // double-click can't create two tenant.
       case model.state {
         Submitting -> #(model, effect.none())
-        _ -> {
+        Idle | Error(_) -> {
           let trimmed = string.trim(model.name)
           case string.is_empty(trimmed) {
             True -> #(
@@ -84,59 +82,68 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn view(model: Model) -> Element(Msg) {
+pub fn view(model: Model) -> Element(Message) {
   let is_submitting = case model.state {
     Submitting -> True
-    _ -> False
+    Idle | Error(_) -> False
   }
 
-  div([class("page tenant-new-page")], [
-    div([class("page-header")], [
-      a([class("back-link"), attribute.href("/admin/tenants")], [
-        text("Back to Tenants"),
+  html.div([attribute.class("page tenant-new-page")], [
+    html.div([attribute.class("page-header")], [
+      html.a([attribute.class("back-link"), attribute.href("/admin/tenants")], [
+        html.text("Back to Tenants"),
       ]),
-      h1([class("page-title")], [text("Create Tenant")]),
+      html.h1([attribute.class("page-title")], [html.text("Create Tenant")]),
     ]),
-    div([class("card form-card")], [
+    html.div([attribute.class("card form-card")], [
       view_error(model.state),
-      form([class("tenant-form"), event.on_submit(fn(_) { Submit })], [
-        div([class("form-group")], [
-          label([for("name")], [text("Name")]),
-          input([
-            type_("text"),
-            id("name"),
-            placeholder("My Application"),
-            value(model.name),
-            event.on_input(UpdateName),
-            attribute.required(True),
+      html.form(
+        [attribute.class("tenant-form"), event.on_submit(fn(_) { Submit })],
+        [
+          html.div([attribute.class("form-group")], [
+            html.label([attribute.for("name")], [html.text("Name")]),
+            html.input([
+              attribute.type_("text"),
+              attribute.id("name"),
+              attribute.placeholder("My Application"),
+              attribute.value(model.name),
+              event.on_input(UpdateName),
+              attribute.required(True),
+            ]),
+            html.p([attribute.class("form-help")], [
+              html.text(
+                "A display name for this tenant. The tenant ID and secrets will be generated automatically.",
+              ),
+            ]),
           ]),
-          p([class("form-help")], [
-            text(
-              "A display name for this tenant. The tenant ID and secrets will be generated automatically.",
-            ),
-          ]),
-        ]),
-        button(
-          [type_("submit"), class("btn btn-primary"), disabled(is_submitting)],
-          [
-            case is_submitting {
-              True -> text("Creating...")
-              False -> text("Create Tenant")
-            },
-          ],
-        ),
-      ]),
+          html.button(
+            [
+              attribute.type_("submit"),
+              attribute.class("btn btn-primary"),
+              attribute.disabled(is_submitting),
+            ],
+            [
+              case is_submitting {
+                True -> html.text("Creating...")
+                False -> html.text("Create Tenant")
+              },
+            ],
+          ),
+        ],
+      ),
     ]),
   ])
 }
 
-fn view_error(state: FormState) -> Element(Msg) {
+fn view_error(state: FormState) -> Element(Message) {
   case state {
     Error(message) ->
-      div([class("alert alert-error"), attribute.role("alert")], [
-        span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-        span([class("alert-message")], [text(message)]),
+      html.div([attribute.class("alert alert-error"), attribute.role("alert")], [
+        html.span([attribute.class("alert-icon"), attribute.aria_hidden(True)], [
+          html.text("!"),
+        ]),
+        html.span([attribute.class("alert-message")], [html.text(message)]),
       ])
-    _ -> element.none()
+    Idle | Submitting -> element.none()
   }
 }

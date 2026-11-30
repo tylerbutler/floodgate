@@ -33,7 +33,7 @@ const ping_timeout_ms = 20_000
 type ConnectionState {
   ConnectionState(
     runtime: server.ConnectionState,
-    sid: String,
+    socket_id: String,
     ping_subject: Subject(server.SendRequest),
     last_inbound_ms: Int,
   )
@@ -118,7 +118,7 @@ fn on_init(
   config: server.TransportConfig(Connection),
   telemetry: transport.Telemetry,
 ) -> #(ConnectionState, Option(process.Selector(server.SendRequest))) {
-  let sid = generate_socket_id()
+  let socket_id = generate_socket_id()
   let ping_subject = process.new_subject()
   let selector =
     process.new_selector()
@@ -139,7 +139,7 @@ fn on_init(
     mist.send_text_frame(
       connection,
       socketio.encode_open(
-        sid,
+        socket_id,
         ping_interval_ms,
         ping_timeout_ms,
         transport.max_inbound_frame_bytes(sockets),
@@ -149,7 +149,7 @@ fn on_init(
   #(
     ConnectionState(
       runtime: runtime,
-      sid: sid,
+      socket_id: socket_id,
       ping_subject: ping_subject,
       last_inbound_ms: now_ms(),
     ),
@@ -175,7 +175,7 @@ fn on_message(
                 connection,
                 state,
                 text,
-                socketio.encode_connect_ack(state.sid),
+                socketio.encode_connect_ack(state.socket_id),
               )
             False ->
               resume(state, server.handle_text_frame(state.runtime, text))
@@ -256,17 +256,17 @@ fn handle_control_frame(
 }
 
 fn socket_ping_ack_id(text: String) -> Option(String) {
-  case
-    string.starts_with(text, "42"),
-    string.contains(text, "[\"ping\""),
-    string.split(string.drop_start(text, 2), "[")
-  {
-    True, True, [id, ..] if id != "" ->
-      case int.parse(id) {
-        Ok(_) -> Some(id)
-        Error(_) -> None
+  case string.starts_with(text, "42") && string.contains(text, "[\"ping\"") {
+    False -> None
+    True ->
+      case string.split(string.drop_start(text, 2), "[") {
+        [id, ..] if id != "" ->
+          case int.parse(id) {
+            Ok(_) -> Some(id)
+            Error(_) -> None
+          }
+        _ -> None
       }
-    _, _, _ -> None
   }
 }
 

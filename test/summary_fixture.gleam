@@ -109,16 +109,16 @@ pub fn contents(tree_sha: String, head: String) -> json.Json {
 }
 
 pub fn proposal(
-  proposal_sn: Int,
-  reference_sn: Int,
+  proposal_sequence_number: Int,
+  reference_sequence_number: Int,
   tree_sha: String,
   head: String,
 ) -> String {
   json.object([
     #("clientId", json.string("summary-client")),
     #("clientSequenceNumber", json.int(1)),
-    #("sequenceNumber", json.int(proposal_sn)),
-    #("referenceSequenceNumber", json.int(reference_sn)),
+    #("sequenceNumber", json.int(proposal_sequence_number)),
+    #("referenceSequenceNumber", json.int(reference_sequence_number)),
     #("minimumSequenceNumber", json.int(0)),
     #("type", json.string("summarize")),
     #("contents", contents(tree_sha, head)),
@@ -127,8 +127,8 @@ pub fn proposal(
   |> json.to_string
 }
 
-pub fn ack(proposal_sn: Int, commit_sha: String) -> String {
-  session_logic.build_summary_ack(commit_sha, proposal_sn, 0, 0)
+pub fn ack(proposal_sequence_number: Int, commit_sha: String) -> String {
+  session_logic.build_summary_ack(commit_sha, proposal_sequence_number, 0, 0)
   |> list.map(fn(field) {
     #(field.0, document_channel.dynamic_to_json(field.1))
   })

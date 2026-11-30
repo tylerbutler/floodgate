@@ -26,14 +26,15 @@ import gleam/otp/actor
 import gleam/pair
 import gleam/result
 import gleam/string
+import gleam/time/timestamp
 import signet/types.{type TokenClaims}
 import silt/object
 import spillway/connect_document
 import spillway/session_logic
 import spillway/signals
 
-pub type DocAssigns {
-  DocAssigns(
+pub type DocumentAssigns {
+  DocumentAssigns(
     client_id: String,
     mode: session.Mode,
     topic: String,
@@ -50,7 +51,7 @@ pub type DocAssigns {
 }
 
 type ChannelState {
-  ChannelState(assigns: DocAssigns, target_id: Int)
+  ChannelState(assigns: DocumentAssigns, target_id: Int)
 }
 
 /// A failed connect. `reason` is the Socket.IO join-error string; `code` and
@@ -87,7 +88,7 @@ type SummarizeContents {
 }
 
 /// Server-originated messages delivered to one joined document channel.
-pub type DocInfo {
+pub type DocumentInfo {
   SignalPush(payload: json.Json)
   /// Any other server-originated event for one socket. The presence worker uses
   /// it for `presence_state` and `presence_error`, which are per-socket frames
@@ -97,7 +98,7 @@ pub type DocInfo {
 }
 
 type Target {
-  Target(id: Int, sender: channel.Sender(DocInfo))
+  Target(id: Int, sender: channel.Sender(DocumentInfo))
 }
 
 type RegistrationState {
@@ -110,113 +111,124 @@ type RegistrationState {
 
 /// Registry for targeted channel sends and presence-diff fan-out.
 pub opaque type Registration {
-  Registration(Subject(RegistrationMsg))
+  Registration(Subject(RegistrationMessage))
 }
 
-type RegistrationMsg {
+type RegistrationMessage {
+  StopRegistration
   SetSockets(beryl.Sockets)
   RegisterTarget(
     socket_id: String,
     topic: String,
-    sender: channel.Sender(DocInfo),
+    sender: channel.Sender(DocumentInfo),
     reply: Subject(Int),
   )
   UnregisterTarget(socket_id: String, topic: String, id: Int)
   GetTarget(
     socket_id: String,
     topic: String,
-    reply: Subject(Option(channel.Sender(DocInfo))),
+    reply: Subject(Result(channel.Sender(DocumentInfo), Nil)),
   )
   BroadcastPresence(presence.Diff)
 }
 
 /// Allocate the runtime registry before building the Beryl child spec.
-pub fn new_registration() -> Registration {
-  let assert Ok(started) =
-    actor.new(RegistrationState(None, 0, dict.new()))
-    |> actor.on_message(fn(state, message) {
-      case message {
-        SetSockets(sockets) ->
-          actor.continue(RegistrationState(..state, sockets: Some(sockets)))
-        RegisterTarget(socket_id, topic, sender, reply) -> {
-          let id = state.next_id + 1
-          process.send(reply, id)
-          actor.continue(
-            RegistrationState(
-              ..state,
-              next_id: id,
-              targets: dict.insert(
-                state.targets,
-                target_key(socket_id, topic),
-                Target(id, sender),
+pub fn new_registration() -> Result(Registration, actor.StartError) {
+  use started <- result.try(
+    store.start_owned(fn() {
+      actor.new(RegistrationState(None, 0, dict.new()))
+      |> actor.on_message(fn(state, message) {
+        case message {
+          StopRegistration -> actor.stop()
+          SetSockets(sockets) ->
+            actor.continue(RegistrationState(..state, sockets: Some(sockets)))
+          RegisterTarget(socket_id, topic, sender, reply) -> {
+            let id = state.next_id + 1
+            process.send(reply, id)
+            actor.continue(
+              RegistrationState(
+                ..state,
+                next_id: id,
+                targets: dict.insert(
+                  state.targets,
+                  target_key(socket_id, topic),
+                  Target(id, sender),
+                ),
               ),
-            ),
-          )
-        }
-        UnregisterTarget(socket_id, topic, id) -> {
-          let key = target_key(socket_id, topic)
-          let targets = case dict.get(state.targets, key) {
-            Ok(Target(id: registered_id, ..)) if registered_id == id ->
-              dict.delete(state.targets, key)
-            _ -> state.targets
+            )
           }
-          actor.continue(RegistrationState(..state, targets: targets))
-        }
-        GetTarget(socket_id, topic, reply) -> {
-          let sender =
-            dict.get(state.targets, target_key(socket_id, topic))
-            |> result.map(fn(target) { target.sender })
-            |> option.from_result
-          process.send(reply, sender)
-          actor.continue(state)
-        }
-        BroadcastPresence(diff) -> {
-          case state.sockets {
-            None -> Nil
-            Some(sockets) ->
-              presence.diff_topics(diff)
-              |> list.each(fn(topic) {
-                let target = case presence.diff_scope(diff) {
-                  presence.LocalNode -> Error(Nil)
-                  presence.Cluster ->
-                    presence.diff_joins(diff, topic)
-                    |> list.first
-                    |> result.try(fn(entry) {
-                      dict.get(
-                        state.targets,
-                        target_key(entry.session_id, topic),
-                      )
-                    })
-                }
-                case target {
-                  Ok(target) -> {
-                    // Queue behind this joiner's snapshot before broadcasting.
-                    let _ =
-                      channel.notify(
-                        target.sender,
-                        PresenceDiffBroadcast(presence_wire.encode_diff(
-                          diff,
-                          topic,
-                        )),
-                      )
-                    Nil
-                  }
-                  Error(Nil) -> {
-                    let _ = beryl.broadcast_presence_diff(sockets, topic, diff)
-                    Nil
-                  }
-                }
-              })
+          UnregisterTarget(socket_id, topic, id) -> {
+            let key = target_key(socket_id, topic)
+            let targets = case dict.get(state.targets, key) {
+              Ok(Target(id: registered_id, ..)) if registered_id == id ->
+                dict.delete(state.targets, key)
+              Ok(_) | Error(_) -> state.targets
+            }
+            actor.continue(RegistrationState(..state, targets: targets))
           }
-          actor.continue(state)
+          GetTarget(socket_id, topic, reply) -> {
+            let sender =
+              dict.get(state.targets, target_key(socket_id, topic))
+              |> result.map(fn(target) { target.sender })
+
+            process.send(reply, sender)
+            actor.continue(state)
+          }
+          BroadcastPresence(diff) -> {
+            case state.sockets {
+              None -> Nil
+              Some(sockets) ->
+                presence.diff_topics(diff)
+                |> list.each(fn(topic) {
+                  let target = case presence.diff_scope(diff) {
+                    presence.LocalNode -> Error(Nil)
+                    presence.Cluster ->
+                      presence.diff_joins(diff, topic)
+                      |> list.first
+                      |> result.try(fn(entry) {
+                        dict.get(
+                          state.targets,
+                          target_key(entry.session_id, topic),
+                        )
+                      })
+                  }
+                  case target {
+                    Ok(target) -> {
+                      // Queue behind this joiner's snapshot before broadcasting.
+                      let _ =
+                        channel.notify(
+                          target.sender,
+                          PresenceDiffBroadcast(presence_wire.encode_diff(
+                            diff,
+                            topic,
+                          )),
+                        )
+                      Nil
+                    }
+                    Error(Nil) -> {
+                      let _ =
+                        beryl.broadcast_presence_diff(sockets, topic, diff)
+                      Nil
+                    }
+                  }
+                })
+            }
+            actor.continue(state)
+          }
         }
-      }
-    })
-    |> actor.start
-  Registration(started.data)
+      })
+      |> actor.start
+    }),
+  )
+  Ok(Registration(started.data))
 }
 
 /// Attach the Beryl runtime after `channel.child_spec` constructs it.
+pub fn stop_registration(registration: Registration) -> Nil {
+  let Registration(subject) = registration
+  process.send(subject, StopRegistration)
+}
+
 pub fn set_sockets(registration: Registration, sockets: beryl.Sockets) -> Nil {
   let Registration(subject) = registration
   process.send(subject, SetSockets(sockets))
@@ -235,7 +247,7 @@ fn register_target(
   registration: Registration,
   socket_id: String,
   topic: String,
-  sender: channel.Sender(DocInfo),
+  sender: channel.Sender(DocumentInfo),
 ) -> Int {
   let Registration(subject) = registration
   process.call(subject, 1000, fn(reply) {
@@ -257,7 +269,7 @@ fn target(
   registration: Registration,
   socket_id: String,
   topic: String,
-) -> Option(channel.Sender(DocInfo)) {
+) -> Result(channel.Sender(DocumentInfo), Nil) {
   let Registration(subject) = registration
   process.call(subject, 1000, fn(reply) { GetTarget(socket_id, topic, reply) })
 }
@@ -269,7 +281,7 @@ fn target_key(socket_id: String, topic: String) -> String {
 pub fn new(
   document_session: Session,
   registration: Registration,
-  presence: Subject(presence_worker.Msg),
+  presence: Subject(presence_worker.Message),
   max_frame_bytes: Int,
 ) -> channel.Handler {
   channel.handler("document:*:*", fn(context) {
@@ -348,8 +360,8 @@ pub fn push_event(
   payload: json.Json,
 ) -> Nil {
   case target(registration, socket_id, topic) {
-    None -> Nil
-    Some(sender) -> {
+    Error(Nil) -> Nil
+    Ok(sender) -> {
       let _ = channel.notify(sender, EventPush(event, payload))
       Nil
     }
@@ -359,7 +371,7 @@ pub fn push_event(
 type PreparedJoin {
   PreparedJoin(
     reply: Option(json.Json),
-    assigns: DocAssigns,
+    assigns: DocumentAssigns,
     actions: List(channel.Action(channel.Active)),
   )
 }
@@ -367,7 +379,7 @@ type PreparedJoin {
 type Connected {
   Connected(
     response: json.Json,
-    assigns: DocAssigns,
+    assigns: DocumentAssigns,
     actions: List(channel.Action(channel.Active)),
   )
 }
@@ -411,8 +423,8 @@ fn is_connect_payload(payload: Dynamic) -> Bool {
 /// Assigns for a Phoenix socket that has joined but not yet connected. `mode`
 /// is never read before `connected` is set — every mode-dependent handler
 /// guards on `connected` first — so the placeholder `Read` grants nothing.
-fn pending_assigns(topic: String) -> DocAssigns {
-  DocAssigns(
+fn pending_assigns(topic: String) -> DocumentAssigns {
+  DocumentAssigns(
     client_id: "",
     mode: session.Read,
     topic: topic,
@@ -453,16 +465,18 @@ fn connect_core(
         Some(supplied) -> supplied
         None -> client_json(mode, claims)
       }
-      let session.Connected(
-        existing,
-        roster,
-        initial_ops,
-        summary_handle,
-        summary_sequence_number,
-        current_sequence_number,
-        recovery,
-        membership,
-      ) =
+      use
+        session.Connected(
+          existing,
+          roster,
+          initial_ops,
+          summary_handle,
+          summary_sequence_number,
+          current_sequence_number,
+          recovery,
+          membership,
+        )
+      <- result.try(
         session.connect(
           document_session,
           topic,
@@ -472,6 +486,8 @@ fn connect_core(
           client_join_data(client_id, client),
           now_seconds() * 1000,
         )
+        |> result.replace_error(storage_connect_error()),
+      )
       let actions = case recovery {
         [] -> []
         recovery -> [
@@ -487,12 +503,12 @@ fn connect_core(
         // The joining client receives its own join op in initialMessages.
         // Excluding it from fan-out avoids an early duplicate before the
         // connect response has established its client ID.
-        session.Writer(sn, message) ->
+        session.Writer(sequence_number, message) ->
           list.append(actions, [
             channel.broadcast_from(
               events.op,
               json.preprocessed_array([
-                session.stored_message_to_json(#(sn, message)),
+                session.stored_message_to_json(#(sequence_number, message)),
               ]),
             ),
           ])
@@ -525,7 +541,7 @@ fn connect_core(
           max_frame_bytes,
           [join_signal],
         ),
-        DocAssigns(
+        DocumentAssigns(
           client_id: client_id,
           mode: mode,
           topic: topic,
@@ -542,8 +558,8 @@ fn connect_core(
 
 fn on_leave(
   document_session: Session,
-  presence: Subject(presence_worker.Msg),
-  assigns: DocAssigns,
+  presence: Subject(presence_worker.Message),
+  assigns: DocumentAssigns,
 ) -> List(channel.Action(channel.Closing)) {
   // Before the `connected` guard: this is the one funnel every termination
   // reaches — a Socket.IO close, a Phoenix close, a heartbeat-sweep eviction, or
@@ -556,21 +572,24 @@ fn on_leave(
   use <- bool.guard(when: !assigns.connected, return: [])
   let actions = case assigns.mode {
     session.Write -> {
-      let session.Left(sn, _, message) =
+      case
         session.leave_sequenced(
           document_session,
           assigns.topic,
           assigns.client_id,
           now_seconds() * 1000,
         )
-      [
-        channel.broadcast(
-          events.op,
-          json.preprocessed_array([
-            session.stored_message_to_json(#(sn, message)),
-          ]),
-        ),
-      ]
+      {
+        Error(Nil) -> []
+        Ok(session.Left(sequence_number, _, message)) -> [
+          channel.broadcast(
+            events.op,
+            json.preprocessed_array([
+              session.stored_message_to_json(#(sequence_number, message)),
+            ]),
+          ),
+        ]
+      }
     }
     session.Read -> {
       session.leave_presence(document_session, assigns.topic, assigns.client_id)
@@ -792,9 +811,10 @@ fn authorize_topic_token(
   payload: Dynamic,
 ) -> Result(TokenClaims, ConnectError) {
   case string.split(topic, ":") {
-    ["document", tenant, doc] ->
+    ["document", tenant, document] ->
       case store.get_tenant_secrets(storage, tenant) {
-        Error(Nil) ->
+        Error(store.Unavailable) -> Error(storage_connect_error())
+        Error(store.NotFound) ->
           Error(ConnectError(
             reason: "invalid_topic",
             code: 400,
@@ -806,7 +826,7 @@ fn authorize_topic_token(
               field(payload, "token", ""),
               [secret1, secret2],
               tenant,
-              doc,
+              document,
               now_seconds(),
             )
           {
@@ -948,13 +968,19 @@ fn initial_clients_json(roster: List(#(String, String))) -> json.Json {
   )
 }
 
-@external(erlang, "floodgate_ffi", "now_seconds")
-fn now_seconds() -> Int
+fn now_seconds() -> Int {
+  timestamp.system_time()
+  |> timestamp.to_unix_seconds_and_nanoseconds
+  |> fn(value) { value.0 }
+}
 
 type ChannelResult {
-  NoReply(DocAssigns)
-  Push(event: String, payload: json.Json, assigns: DocAssigns)
-  Actions(assigns: DocAssigns, actions: List(channel.Action(channel.Active)))
+  NoReply(DocumentAssigns)
+  Push(event: String, payload: json.Json, assigns: DocumentAssigns)
+  Actions(
+    assigns: DocumentAssigns,
+    actions: List(channel.Action(channel.Active)),
+  )
 }
 
 fn apply_result(
@@ -982,11 +1008,11 @@ fn apply_result(
 fn handle_in(
   document_session: Session,
   registration: Registration,
-  presence: Subject(presence_worker.Msg),
+  presence: Subject(presence_worker.Message),
   event: String,
   payload: Dynamic,
   socket_id: String,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
   max_frame_bytes: Int,
 ) -> ChannelResult {
   case event, assigns.connected {
@@ -1030,7 +1056,7 @@ fn handle_in(
             assigns.user_id,
             meta,
           )
-          NoReply(DocAssigns(..assigns, presence_joined: True))
+          NoReply(DocumentAssigns(..assigns, presence_joined: True))
         }
       }
     e, True if e == presence_worker.event_update ->
@@ -1060,25 +1086,33 @@ fn handle_in(
     // error. The payload is ignored.
     e, True if e == presence_worker.event_leave -> {
       presence_worker.leave(presence, assigns.client_id)
-      NoReply(DocAssigns(..assigns, presence_joined: False))
+      NoReply(DocumentAssigns(..assigns, presence_joined: False))
     }
     "requestOps", True ->
-      Push(
-        events.op,
-        ops_to_json(session.since(
+      case
+        session.since(
           document_session,
           assigns.topic,
           int_field(payload, "from", 0),
-        )),
-        assigns,
-      )
+        )
+      {
+        Ok(ops) -> Push(events.op, ops_to_json(ops), assigns)
+        Error(Nil) ->
+          Push(
+            events.nack,
+            json.preprocessed_array([
+              nack_json(None, 0, 503, "Storage is unavailable"),
+            ]),
+            assigns,
+          )
+      }
     // Without this an idle levee-mode client never advances its reference
     // sequence number and the minimum sequence number stalls for the document.
     "noop", True -> {
       case field(payload, "clientId", "") == assigns.client_id {
         False -> Nil
         True ->
-          session.update_client_rsn(
+          session.update_client_reference_sequence_number(
             document_session,
             assigns.topic,
             assigns.client_id,
@@ -1091,9 +1125,10 @@ fn handle_in(
       Push(
         events.nack,
         json.preprocessed_array([
-          nack_json(
+          sequence_nack(
+            document_session,
+            assigns.topic,
             None,
-            session.sequence_number(document_session, assigns.topic),
             400,
             "Submit summaries as sequenced summarize operations",
           ),
@@ -1110,7 +1145,7 @@ fn connect_phase_two(
   document_session: Session,
   payload: Dynamic,
   socket_id: String,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
   max_frame_bytes: Int,
 ) -> ChannelResult {
   case
@@ -1137,7 +1172,7 @@ fn connect_phase_two(
 fn submit_op(
   document_session: Session,
   payload: Dynamic,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
 ) -> ChannelResult {
   case assigns.mode {
     session.Write -> submit_writable_ops(document_session, payload, assigns)
@@ -1155,7 +1190,7 @@ fn submit_op(
 fn submit_writable_ops(
   document_session: Session,
   payload: Dynamic,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
 ) -> ChannelResult {
   case
     field(payload, "clientId", "") == assigns.client_id,
@@ -1194,9 +1229,10 @@ fn submit_writable_ops(
                   )
                 False -> #(
                   [
-                    nack_json(
+                    sequence_nack(
+                      document_session,
+                      assigns.topic,
                       Some(op),
-                      session.sequence_number(document_session, assigns.topic),
                       403,
                       "Summary scope required",
                     ),
@@ -1213,28 +1249,43 @@ fn submit_writable_ops(
                   assigns.client_id,
                   op.client_sequence_number,
                   op.reference_sequence_number,
-                  fn(sn, msn) {
-                    sequenced_op_json(assigns.client_id, op, sn, msn)
+                  fn(sequence_number, minimum_sequence_number) {
+                    sequenced_op_json(
+                      assigns.client_id,
+                      op,
+                      sequence_number,
+                      minimum_sequence_number,
+                    )
                     |> json.to_string
                   },
                 )
               {
-                session.MessageAssigned(sn, _, message) -> {
+                Ok(session.MessageAssigned(sequence_number, _, message)) -> {
                   #(nacks, [
                     channel.broadcast(
                       events.op,
                       json.preprocessed_array([
-                        session.stored_message_to_json(#(sn, message)),
+                        session.stored_message_to_json(#(
+                          sequence_number,
+                          message,
+                        )),
                       ]),
                     ),
                     ..broadcasts
                   ])
                 }
-                session.MessageRejected(current_sn) -> #(
+                Error(Nil) -> #(
+                  [
+                    nack_json(Some(op), 0, 503, "Storage is unavailable"),
+                    ..nacks
+                  ],
+                  broadcasts,
+                )
+                Ok(session.MessageRejected(current_sequence_number)) -> #(
                   [
                     nack_json(
                       Some(op),
-                      current_sn,
+                      current_sequence_number,
                       400,
                       "Invalid client or reference sequence number",
                     ),
@@ -1265,7 +1316,7 @@ fn submit_writable_ops(
 fn submit_summary_op(
   document_session: Session,
   op: SubmittedOp,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
   nacks: List(json.Json),
   broadcasts: List(channel.Action(channel.Active)),
 ) -> #(List(json.Json), List(channel.Action(channel.Active))) {
@@ -1276,12 +1327,21 @@ fn submit_summary_op(
       assigns.client_id,
       op.client_sequence_number,
       op.reference_sequence_number,
-      fn(summary_sn, response_sn, msn, _roster, current_summary) {
+      fn(
+        summary_sequence_number,
+        response_sequence_number,
+        minimum_sequence_number,
+        _roster,
+        current_summary,
+      ) {
         let outcome = case summarize_contents(op.contents) {
           Error(reason) -> #(None, reason)
           Ok(contents) -> {
-            let history = session.since(document_session, assigns.topic, 0)
-            case
+            let persisted = {
+              use history <- result.try(
+                session.since(document_session, assigns.topic, 0)
+                |> result.replace_error("Storage is unavailable"),
+              )
               persist_summary(
                 session.storage(document_session),
                 assigns.topic,
@@ -1294,7 +1354,8 @@ fn submit_summary_op(
                 ),
                 history,
               )
-            {
+            }
+            case persisted {
               Ok(commit_sha) -> #(Some(commit_sha), "")
               Error(reason) -> #(None, reason)
             }
@@ -1302,18 +1363,28 @@ fn submit_summary_op(
         }
         let response = case outcome.0 {
           Some(handle) ->
-            summary_ack_json(handle, summary_sn, msn, now_seconds() * 1000)
+            summary_ack_json(
+              handle,
+              summary_sequence_number,
+              minimum_sequence_number,
+              now_seconds() * 1000,
+            )
           None ->
             summary_nack_json(
-              summary_sn,
-              response_sn,
-              msn,
+              summary_sequence_number,
+              response_sequence_number,
+              minimum_sequence_number,
               outcome.1,
               now_seconds() * 1000,
             )
         }
         #(
-          sequenced_op_json(assigns.client_id, op, summary_sn, msn)
+          sequenced_op_json(
+            assigns.client_id,
+            op,
+            summary_sequence_number,
+            minimum_sequence_number,
+          )
             |> json.to_string,
           json.to_string(response),
           outcome.0,
@@ -1321,29 +1392,39 @@ fn submit_summary_op(
       },
     )
   {
-    session.SummaryMessagesAssigned(
-      summary_sn,
-      response_sn,
+    Ok(session.SummaryMessagesAssigned(
+      summary_sequence_number,
+      response_sequence_number,
       _,
       summary_message,
       response_message,
-    ) -> {
+    )) -> {
       #(nacks, [
         channel.broadcast(
           events.op,
           json.preprocessed_array([
-            session.stored_message_to_json(#(summary_sn, summary_message)),
-            session.stored_message_to_json(#(response_sn, response_message)),
+            session.stored_message_to_json(#(
+              summary_sequence_number,
+              summary_message,
+            )),
+            session.stored_message_to_json(#(
+              response_sequence_number,
+              response_message,
+            )),
           ]),
         ),
         ..broadcasts
       ])
     }
-    session.SummaryMessagesRejected(current_sn) -> #(
+    Error(Nil) -> #(
+      [nack_json(Some(op), 0, 503, "Storage is unavailable"), ..nacks],
+      broadcasts,
+    )
+    Ok(session.SummaryMessagesRejected(current_sequence_number)) -> #(
       [
         nack_json(
           Some(op),
-          current_sn,
+          current_sequence_number,
           400,
           "Invalid client or reference sequence number",
         ),
@@ -1628,10 +1709,10 @@ fn protocol_blob_body(content: String) -> String {
 ///
 /// Scribe snapshots the protocol state *as of the summary's reference sequence
 /// number*: it replays pending ops up to that point and reads the handler back,
-/// so the attributes carry the MSN of the last op at or before the reference,
-/// paired with the reference itself. The document's MSN when the summarize op
+/// so the attributes carry the minimum sequence number of the last op at or before the reference,
+/// paired with the reference itself. The document's minimum sequence number when the summarize op
 /// was sequenced is a later, higher value — writing that one gives a container
-/// loading the summary a starting MSN ahead of the very ops it then reads, and
+/// loading the summary a starting minimum sequence number ahead of the very ops it then reads, and
 /// the client rejects the first of them with "Invalid MinimumSequenceNumber
 /// from service - document may have been restored to previous state".
 pub fn protocol_minimum_sequence_number(
@@ -1723,7 +1804,7 @@ fn submit_signals(
   document_session: Session,
   registration: Registration,
   payload: Dynamic,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
 ) -> ChannelResult {
   case
     field(payload, "clientId", "") == assigns.client_id,
@@ -1736,7 +1817,7 @@ fn submit_signals(
       })
       NoReply(assigns)
     }
-    _, _ -> NoReply(assigns)
+    False, _ | True, Error(_) -> NoReply(assigns)
   }
 }
 
@@ -1753,7 +1834,7 @@ fn submit_signals(
 fn relay_signal(
   document_session: Session,
   registration: Registration,
-  assigns: DocAssigns,
+  assigns: DocumentAssigns,
   signal: signals.NormalizedSignal,
 ) -> Nil {
   let message_fields = [
@@ -1771,7 +1852,7 @@ fn relay_signal(
     True ->
       case signal.target_client_id {
         Some(target) if target == assigns.client_id -> [target]
-        _ ->
+        Some(_) | None ->
           session_logic.determine_signal_recipients(
             assigns.client_id,
             signal.targeted_clients,
@@ -1784,11 +1865,11 @@ fn relay_signal(
   recipients
   |> list.each(fn(recipient) {
     case target(registration, recipient, assigns.topic) {
-      Some(sender) -> {
+      Ok(sender) -> {
         let _ = channel.notify(sender, SignalPush(message))
         Nil
       }
-      None -> Nil
+      Error(Nil) -> Nil
     }
   })
 }
@@ -1816,8 +1897,11 @@ fn submitted_ops(
 }
 
 fn submitted_op_decoder() -> decode.Decoder(SubmittedOp) {
-  use csn <- decode.field("clientSequenceNumber", decode.int)
-  use rsn <- decode.field("referenceSequenceNumber", decode.int)
+  use client_sequence_number <- decode.field("clientSequenceNumber", decode.int)
+  use reference_sequence_number <- decode.field(
+    "referenceSequenceNumber",
+    decode.int,
+  )
   use kind <- decode.optional_field("type", "op", decode.string)
   use contents <- decode.optional_field(
     "contents",
@@ -1829,8 +1913,8 @@ fn submitted_op_decoder() -> decode.Decoder(SubmittedOp) {
   use traces <- optional_dynamic_field("traces")
   use compression <- optional_dynamic_field("compression")
   decode.success(SubmittedOp(
-    csn,
-    rsn,
+    client_sequence_number,
+    reference_sequence_number,
     kind,
     contents,
     metadata,
@@ -1935,13 +2019,13 @@ fn sequenced_op_json(
 
 fn summary_ack_json(
   handle: String,
-  summary_sn: Int,
+  summary_sequence_number: Int,
   minimum_sequence_number: Int,
   timestamp: Int,
 ) -> json.Json {
   session_logic.build_summary_ack(
     handle,
-    summary_sn,
+    summary_sequence_number,
     minimum_sequence_number,
     timestamp,
   )
@@ -1950,25 +2034,27 @@ fn summary_ack_json(
 }
 
 fn summary_nack_json(
-  summary_sn: Int,
-  response_sn: Int,
+  summary_sequence_number: Int,
+  response_sequence_number: Int,
   minimum_sequence_number: Int,
   reason: String,
   timestamp: Int,
 ) -> json.Json {
   json.object([
     #("clientId", json.null()),
-    #("sequenceNumber", json.int(response_sn)),
+    #("sequenceNumber", json.int(response_sequence_number)),
     #("minimumSequenceNumber", json.int(minimum_sequence_number)),
     #("clientSequenceNumber", json.int(-1)),
-    #("referenceSequenceNumber", json.int(summary_sn)),
+    #("referenceSequenceNumber", json.int(summary_sequence_number)),
     #("type", json.string("summaryNack")),
     #(
       "contents",
       json.object([
         #(
           "summaryProposal",
-          json.object([#("summarySequenceNumber", json.int(summary_sn))]),
+          json.object([
+            #("summarySequenceNumber", json.int(summary_sequence_number)),
+          ]),
         ),
         #("code", json.int(400)),
         #("message", json.string(reason)),
@@ -2033,7 +2119,7 @@ fn add_optional_json(
 pub fn dynamic_to_json(value: Dynamic) -> json.Json {
   case decode.run(value, decode.optional(decode.dynamic)) {
     Ok(None) -> json.null()
-    _ -> non_null_dynamic_to_json(value)
+    Ok(Some(_)) | Error(_) -> non_null_dynamic_to_json(value)
   }
 }
 
@@ -2091,5 +2177,22 @@ fn int_field(value: Dynamic, key: String, default: Int) -> Int {
   case decode.run(value, decode.field(key, decode.int, decode.success)) {
     Ok(found) -> found
     Error(_) -> default
+  }
+}
+
+fn storage_connect_error() -> ConnectError {
+  ConnectError("storage_unavailable", 503, "Storage is unavailable")
+}
+
+fn sequence_nack(
+  document_session: Session,
+  topic: String,
+  op: Option(SubmittedOp),
+  code: Int,
+  message: String,
+) -> json.Json {
+  case session.sequence_number(document_session, topic) {
+    Ok(sequence_number) -> nack_json(op, sequence_number, code, message)
+    Error(Nil) -> nack_json(op, 0, 503, "Storage is unavailable")
   }
 }

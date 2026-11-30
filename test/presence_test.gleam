@@ -34,10 +34,10 @@ const tenant = "fluid"
 @external(erlang, "floodgate_ffi", "now_seconds")
 fn now() -> Int
 
-fn token_for(doc: String, user: String) -> String {
+fn token_for(document_id: String, user: String) -> String {
   auth.mint_token(
     tenant,
-    doc,
+    document_id,
     ["doc:read", "doc:write"],
     user,
     secret,
@@ -61,7 +61,7 @@ fn meta_of(payload: String, client_id: String) -> Result(String, String) {
 }
 
 /// A well-formed command yields the app's fields plus the server's session id.
-pub fn presence_meta_stamps_the_server_session_id_test() {
+pub fn presence_meta_stamps_the_server_session_id_test() -> Nil {
   let assert Ok(meta) = meta_of("{\"meta\":{\"panel\":\"sudoku\"}}", "client-7")
 
   meta |> string.contains("\"client_id\":\"client-7\"") |> should.be_true
@@ -70,7 +70,7 @@ pub fn presence_meta_stamps_the_server_session_id_test() {
 
 /// A server-owned name at the command's *top level* is an identity claim, and is
 /// rejected rather than ignored.
-pub fn claiming_a_server_owned_field_is_rejected_test() {
+pub fn claiming_a_server_owned_field_is_rejected_test() -> Nil {
   ["key", "clientId", "session_id", "phx_ref", "phx_ref_prev"]
   |> list.each(fn(field) {
     let assert Error(frame) =
@@ -87,7 +87,7 @@ pub fn claiming_a_server_owned_field_is_rejected_test() {
 
 /// The same names *inside* `meta` are smuggled rather than claimed: strip them
 /// and keep the command, so the server's own values reach the wire.
-pub fn reserved_fields_inside_meta_are_replaced_test() {
+pub fn reserved_fields_inside_meta_are_replaced_test() -> Nil {
   let assert Ok(meta) =
     meta_of(
       "{\"meta\":{\"client_id\":\"forged\",\"phx_ref\":\"forged\",\"panel\":\"x\"}}",
@@ -101,7 +101,7 @@ pub fn reserved_fields_inside_meta_are_replaced_test() {
 
 /// Metadata must be an object: the `metas` shape puts `phx_ref` and `client_id`
 /// alongside the app's fields, and a scalar or array leaves nowhere to put them.
-pub fn non_object_metadata_is_rejected_test() {
+pub fn non_object_metadata_is_rejected_test() -> Nil {
   ["{\"meta\":\"sudoku\"}", "{\"meta\":[1,2]}", "{\"meta\":7}", "{}", "[]"]
   |> list.each(fn(payload) {
     let assert Error(frame) = meta_of(payload, "client-7")
@@ -144,11 +144,15 @@ fn route(channels: beryl.Sockets, socket_id: String, frame: String) -> Nil {
   Nil
 }
 
-fn phoenix_event(doc: String, event: String, payload: String) -> String {
+fn phoenix_event(
+  document_id: String,
+  event: String,
+  payload: String,
+) -> String {
   "[\"1\",null,\"document:"
   <> tenant
   <> ":"
-  <> doc
+  <> document_id
   <> "\",\""
   <> event
   <> "\","
@@ -158,7 +162,7 @@ fn phoenix_event(doc: String, event: String, payload: String) -> String {
 
 fn connect(
   channels: beryl.Sockets,
-  doc: String,
+  document_id: String,
   token: String,
   socket_id: String,
 ) -> Nil {
@@ -168,7 +172,7 @@ fn connect(
     "[\"1\",\"1\",\"document:"
       <> tenant
       <> ":"
-      <> doc
+      <> document_id
       <> "\",\"phx_join\",{\"token\":\""
       <> token
       <> "\"}]",
@@ -177,12 +181,12 @@ fn connect(
     channels,
     socket_id,
     phoenix_event(
-      doc,
+      document_id,
       "connect_document",
       "{\"tenantId\":\""
         <> tenant
         <> "\",\"id\":\""
-        <> doc
+        <> document_id
         <> "\",\"token\":\""
         <> token
         <> "\",\"mode\":\"write\",\"client\":{},\"versions\":[\"^0.4.0\"]}",
@@ -199,14 +203,14 @@ fn drain(sent: process.Subject(String)) -> Nil {
 
 fn join_presence(
   channels: beryl.Sockets,
-  doc: String,
+  document_id: String,
   socket_id: String,
   meta: String,
 ) -> Nil {
   route(
     channels,
     socket_id,
-    phoenix_event(doc, "joinPresence", "{\"meta\":" <> meta <> "}"),
+    phoenix_event(document_id, "joinPresence", "{\"meta\":" <> meta <> "}"),
   )
 }
 
@@ -261,19 +265,21 @@ fn side(
   groups(inner)
 }
 
-fn start(doc: String) -> #(beryl.Sockets, String) {
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
-  #(channels, token_for(doc, "alice"))
+fn start(document_id: String) -> #(beryl.Sockets, String) {
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
+  #(channels, token_for(document_id, "alice"))
 }
 
 /// The capability, without which every watershed client silently negotiates down
 /// to heartbeat presence. The gate is strict: present *and* boolean `true`.
-pub fn handshake_advertises_presence_v1_test() {
-  let doc = "presence-capability"
-  let #(channels, token) = start(doc)
+pub fn handshake_advertises_presence_v1_test() -> Nil {
+  let document_id = "presence-capability"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-cap")
-  connect(channels, doc, token, "s-cap")
+  connect(channels, document_id, token, "s-cap")
 
   let frame = next(sent, "connect_document_success")
   let assert Ok(supported) =
@@ -287,14 +293,14 @@ pub fn handshake_advertises_presence_v1_test() {
 /// Phoenix's join ordering: the snapshot is taken *before* the joiner is
 /// tracked, so it learns of its own session from the diff that follows. A
 /// snapshot already containing the joiner would make the diff a duplicate.
-pub fn joining_sends_state_then_broadcasts_a_diff_test() {
-  let doc = "presence-join"
-  let #(channels, token) = start(doc)
+pub fn joining_sends_state_then_broadcasts_a_diff_test() -> Nil {
+  let document_id = "presence-join"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-join")
-  connect(channels, doc, token, "s-join")
+  connect(channels, document_id, token, "s-join")
   drain(sent)
 
-  join_presence(channels, doc, "s-join", "{\"panel\":\"sudoku\"}")
+  join_presence(channels, document_id, "s-join", "{\"panel\":\"sudoku\"}")
 
   groups(payload_of(next(sent, "presence_state"))) |> should.equal([])
 
@@ -307,12 +313,12 @@ pub fn joining_sends_state_then_broadcasts_a_diff_test() {
   meta |> string.contains("phx_ref") |> should.be_true
 }
 
-pub fn presence_diffs_only_reach_their_document_test() {
-  let doc = "presence-isolated"
-  let #(channels, token) = start(doc)
+pub fn presence_diffs_only_reach_their_document_test() -> Nil {
+  let document_id = "presence-isolated"
+  let #(channels, token) = start(document_id)
   let joined = attach(channels, "s-isolated")
   let other = attach(channels, "s-other-doc")
-  connect(channels, doc, token, "s-isolated")
+  connect(channels, document_id, token, "s-isolated")
   connect(
     channels,
     "presence-other",
@@ -322,7 +328,7 @@ pub fn presence_diffs_only_reach_their_document_test() {
   drain(joined)
   drain(other)
 
-  join_presence(channels, doc, "s-isolated", "{\"panel\":\"sudoku\"}")
+  join_presence(channels, document_id, "s-isolated", "{\"panel\":\"sudoku\"}")
   let _ = next(joined, "presence_state")
   let _ = next(joined, "presence_diff")
   process.receive(other, 300) |> should.equal(Error(Nil))
@@ -330,18 +336,18 @@ pub fn presence_diffs_only_reach_their_document_test() {
 
 /// The property heartbeat presence cannot have: a late joiner has the full
 /// roster immediately, with no wait for anyone's next heartbeat.
-pub fn a_late_joiner_receives_the_existing_roster_test() {
-  let doc = "presence-late"
-  let #(channels, token) = start(doc)
+pub fn a_late_joiner_receives_the_existing_roster_test() -> Nil {
+  let document_id = "presence-late"
+  let #(channels, token) = start(document_id)
   let first = attach(channels, "s-late-1")
-  connect(channels, doc, token, "s-late-1")
-  join_presence(channels, doc, "s-late-1", "{\"panel\":\"sudoku\"}")
+  connect(channels, document_id, token, "s-late-1")
+  join_presence(channels, document_id, "s-late-1", "{\"panel\":\"sudoku\"}")
   drain(first)
 
   let second = attach(channels, "s-late-2")
-  connect(channels, doc, token_for(doc, "bob"), "s-late-2")
+  connect(channels, document_id, token_for(document_id, "bob"), "s-late-2")
   drain(second)
-  join_presence(channels, doc, "s-late-2", "{\"panel\":\"text\"}")
+  join_presence(channels, document_id, "s-late-2", "{\"panel\":\"text\"}")
 
   let assert [#("alice", [meta])] =
     groups(payload_of(next(second, "presence_state")))
@@ -351,22 +357,22 @@ pub fn a_late_joiner_receives_the_existing_roster_test() {
 
 /// Two tabs of one user are two sessions under one key, not one overwriting the
 /// other — which is exactly what the `{key: {metas: [...]}}` grouping is for.
-pub fn two_sessions_share_one_key_test() {
-  let doc = "presence-two-tabs"
-  let #(channels, token) = start(doc)
+pub fn two_sessions_share_one_key_test() -> Nil {
+  let document_id = "presence-two-tabs"
+  let #(channels, token) = start(document_id)
   let first = attach(channels, "s-tab-1")
   let second = attach(channels, "s-tab-2")
-  connect(channels, doc, token, "s-tab-1")
-  connect(channels, doc, token, "s-tab-2")
-  join_presence(channels, doc, "s-tab-1", "{\"panel\":\"a\"}")
-  join_presence(channels, doc, "s-tab-2", "{\"panel\":\"b\"}")
+  connect(channels, document_id, token, "s-tab-1")
+  connect(channels, document_id, token, "s-tab-2")
+  join_presence(channels, document_id, "s-tab-1", "{\"panel\":\"a\"}")
+  join_presence(channels, document_id, "s-tab-2", "{\"panel\":\"b\"}")
   drain(first)
   drain(second)
 
   let third = attach(channels, "s-tab-3")
-  connect(channels, doc, token_for(doc, "bob"), "s-tab-3")
+  connect(channels, document_id, token_for(document_id, "bob"), "s-tab-3")
   drain(third)
-  join_presence(channels, doc, "s-tab-3", "{\"panel\":\"c\"}")
+  join_presence(channels, document_id, "s-tab-3", "{\"panel\":\"c\"}")
 
   let assert [#("alice", metas)] =
     groups(payload_of(next(third, "presence_state")))
@@ -382,9 +388,9 @@ pub fn two_sessions_share_one_key_test() {
 
   // A fresh snapshot confirms it: alice is down to one session, not zero.
   let fourth = attach(channels, "s-tab-4")
-  connect(channels, doc, token_for(doc, "carol"), "s-tab-4")
+  connect(channels, document_id, token_for(document_id, "carol"), "s-tab-4")
   drain(fourth)
-  join_presence(channels, doc, "s-tab-4", "{\"panel\":\"d\"}")
+  join_presence(channels, document_id, "s-tab-4", "{\"panel\":\"d\"}")
 
   let assert [#("alice", [survivor]), #("bob", [_])] =
     groups(payload_of(next(fourth, "presence_state")))
@@ -392,18 +398,22 @@ pub fn two_sessions_share_one_key_test() {
 }
 
 /// An update atomically replaces the metadata under the same key.
-pub fn updating_emits_one_replacement_diff_test() {
-  let doc = "presence-update"
-  let #(channels, token) = start(doc)
+pub fn updating_emits_one_replacement_diff_test() -> Nil {
+  let document_id = "presence-update"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-upd")
-  connect(channels, doc, token, "s-upd")
-  join_presence(channels, doc, "s-upd", "{\"panel\":\"sudoku\"}")
+  connect(channels, document_id, token, "s-upd")
+  join_presence(channels, document_id, "s-upd", "{\"panel\":\"sudoku\"}")
   drain(sent)
 
   route(
     channels,
     "s-upd",
-    phoenix_event(doc, "updatePresence", "{\"meta\":{\"panel\":\"text\"}}"),
+    phoenix_event(
+      document_id,
+      "updatePresence",
+      "{\"meta\":{\"panel\":\"text\"}}",
+    ),
   )
 
   let replacement = payload_of(next(sent, "presence_diff"))
@@ -417,35 +427,35 @@ pub fn updating_emits_one_replacement_diff_test() {
 
 /// An explicit leave removes the session, and a duplicate leave is a silent
 /// no-op — deliberately asymmetric with update, which errors.
-pub fn leaving_broadcasts_only_leaves_and_repeats_are_silent_test() {
-  let doc = "presence-leave"
-  let #(channels, token) = start(doc)
+pub fn leaving_broadcasts_only_leaves_and_repeats_are_silent_test() -> Nil {
+  let document_id = "presence-leave"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-leave")
-  connect(channels, doc, token, "s-leave")
-  join_presence(channels, doc, "s-leave", "{\"panel\":\"sudoku\"}")
+  connect(channels, document_id, token, "s-leave")
+  join_presence(channels, document_id, "s-leave", "{\"panel\":\"sudoku\"}")
   drain(sent)
 
-  route(channels, "s-leave", phoenix_event(doc, "leavePresence", "{}"))
+  route(channels, "s-leave", phoenix_event(document_id, "leavePresence", "{}"))
 
   let diff = payload_of(next(sent, "presence_diff"))
   side(diff, "joins") |> should.equal([])
   let assert [#("alice", [_])] = side(diff, "leaves")
 
-  route(channels, "s-leave", phoenix_event(doc, "leavePresence", "{}"))
+  route(channels, "s-leave", phoenix_event(document_id, "leavePresence", "{}"))
   process.receive(sent, 300) |> should.equal(Error(Nil))
 }
 
 /// Socket loss removes presence with no browser involvement — the property
 /// server presence exists for, which a TTL can only approximate.
-pub fn disconnect_removes_presence_for_the_survivors_test() {
-  let doc = "presence-disconnect"
-  let #(channels, token) = start(doc)
+pub fn disconnect_removes_presence_for_the_survivors_test() -> Nil {
+  let document_id = "presence-disconnect"
+  let #(channels, token) = start(document_id)
   let leaving = attach(channels, "s-dc-1")
   let survivor = attach(channels, "s-dc-2")
-  connect(channels, doc, token, "s-dc-1")
-  connect(channels, doc, token_for(doc, "bob"), "s-dc-2")
-  join_presence(channels, doc, "s-dc-1", "{\"panel\":\"sudoku\"}")
-  join_presence(channels, doc, "s-dc-2", "{\"panel\":\"text\"}")
+  connect(channels, document_id, token, "s-dc-1")
+  connect(channels, document_id, token_for(document_id, "bob"), "s-dc-2")
+  join_presence(channels, document_id, "s-dc-1", "{\"panel\":\"sudoku\"}")
+  join_presence(channels, document_id, "s-dc-2", "{\"panel\":\"text\"}")
   drain(leaving)
   drain(survivor)
 
@@ -464,7 +474,7 @@ pub fn disconnect_removes_presence_for_the_survivors_test() {
 /// anything, and a disconnected socket cannot send the update through the
 /// channel at all. Being one actor is the whole mechanism — cleanup drops the
 /// tracking ref, so the update behind it finds nothing to re-track.
-pub fn an_update_behind_a_disconnect_does_not_resurrect_test() {
+pub fn an_update_behind_a_disconnect_does_not_resurrect_test() -> Nil {
   let #(worker, diffs, pushes) = worker_only("race")
 
   presence_worker.join(
@@ -502,7 +512,7 @@ pub fn an_update_behind_a_disconnect_does_not_resurrect_test() {
 fn worker_only(
   label: String,
 ) -> #(
-  process.Subject(presence_worker.Msg),
+  process.Subject(presence_worker.Message),
   process.Subject(presence.Diff),
   process.Subject(#(String, String, String, String)),
 ) {
@@ -525,7 +535,7 @@ fn worker_only(
 }
 
 /// A duplicate cleanup is a no-op, not a second leave.
-pub fn a_repeated_cleanup_emits_nothing_test() {
+pub fn a_repeated_cleanup_emits_nothing_test() -> Nil {
   let #(worker, diffs, pushes) = worker_only("repeat")
 
   presence_worker.join(
@@ -548,17 +558,17 @@ pub fn a_repeated_cleanup_emits_nothing_test() {
 
 /// Presence commands are pushes with no reply channel, so a rejection has to
 /// come back as a frame of its own.
-pub fn updating_without_joining_is_rejected_test() {
-  let doc = "presence-not-joined"
-  let #(channels, token) = start(doc)
+pub fn updating_without_joining_is_rejected_test() -> Nil {
+  let document_id = "presence-not-joined"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-nj")
-  connect(channels, doc, token, "s-nj")
+  connect(channels, document_id, token, "s-nj")
   drain(sent)
 
   route(
     channels,
     "s-nj",
-    phoenix_event(doc, "updatePresence", "{\"meta\":{\"panel\":\"x\"}}"),
+    phoenix_event(document_id, "updatePresence", "{\"meta\":{\"panel\":\"x\"}}"),
   )
 
   let frame = next(sent, "presence_error")
@@ -571,10 +581,10 @@ pub fn updating_without_joining_is_rejected_test() {
 /// the check that `socketio_transport`'s catch-all really does carry an event it
 /// has never heard of, in both directions. If that ever stops being true, the two
 /// endpoints have diverged and this is where it shows.
-pub fn presence_works_over_the_socketio_endpoint_test() {
-  let doc = "presence-socketio"
-  let topic = "document:" <> tenant <> ":" <> doc
-  let #(channels, token) = start(doc)
+pub fn presence_works_over_the_socketio_endpoint_test() -> Nil {
+  let document_id = "presence-socketio"
+  let topic = "document:" <> tenant <> ":" <> document_id
+  let #(channels, token) = start(document_id)
 
   let sent = process.new_subject()
   let assert Ok(owner) = transport.runtime_pid(channels)
@@ -604,7 +614,7 @@ pub fn presence_works_over_the_socketio_endpoint_test() {
         codec.Join,
         dynamic.properties([
           #(dynamic.string("tenantId"), dynamic.string(tenant)),
-          #(dynamic.string("id"), dynamic.string(doc)),
+          #(dynamic.string("id"), dynamic.string(document_id)),
           #(dynamic.string("token"), dynamic.string(token)),
           #(dynamic.string("mode"), dynamic.string("read")),
         ]),
@@ -645,9 +655,9 @@ pub fn presence_works_over_the_socketio_endpoint_test() {
 
 /// Presence must never be attributable to an unauthenticated socket: before
 /// connect there is no verified user id to key it by.
-pub fn joining_before_the_handshake_is_rejected_test() {
-  let doc = "presence-unauth"
-  let #(channels, token) = start(doc)
+pub fn joining_before_the_handshake_is_rejected_test() -> Nil {
+  let document_id = "presence-unauth"
+  let #(channels, token) = start(document_id)
   let sent = attach(channels, "s-unauth")
   // Phase one only: joined, but no connect_document.
   route(
@@ -656,14 +666,14 @@ pub fn joining_before_the_handshake_is_rejected_test() {
     "[\"1\",\"1\",\"document:"
       <> tenant
       <> ":"
-      <> doc
+      <> document_id
       <> "\",\"phx_join\",{\"token\":\""
       <> token
       <> "\"}]",
   )
   drain(sent)
 
-  join_presence(channels, doc, "s-unauth", "{\"panel\":\"x\"}")
+  join_presence(channels, document_id, "s-unauth", "{\"panel\":\"x\"}")
 
   let frame = next(sent, "presence_error")
   frame |> string.contains("\"code\":\"unauthenticated\"") |> should.be_true

@@ -11,6 +11,7 @@ import gleam/int
 import gleam/javascript/promise
 import gleam/json
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import lustre/effect.{type Effect}
 
 @external(javascript, "../floodgate_admin_ffi.mjs", "get_origin")
@@ -27,12 +28,12 @@ pub type User {
   User(id: String, email: String, display_name: String, created_at: Int)
 }
 
-pub type AuthResponse {
-  AuthResponse(user: User, token: String)
+pub type AuthenticationResponse {
+  AuthenticationResponse(user: User, token: String)
 }
 
-pub type AuthConfig {
-  AuthConfig(password_auth: Bool)
+pub type AuthenticationConfig {
+  AuthenticationConfig(password_authentication: Bool)
 }
 
 pub type LogoutResponse {
@@ -52,7 +53,7 @@ pub type ApiError {
 pub fn is_session_expired(error: ApiError) -> Bool {
   case error {
     ServerError(401, _) | ServerError(403, _) -> True
-    _ -> False
+    ServerError(_, _) | NetworkError(_) | DecodeError(_) -> False
   }
 }
 
@@ -88,10 +89,10 @@ fn user_decoder() -> Decoder(User) {
   decode.success(User(id:, email:, display_name:, created_at:))
 }
 
-fn auth_response_decoder() -> Decoder(AuthResponse) {
+fn authentication_response_decoder() -> Decoder(AuthenticationResponse) {
   use user <- decode.field("user", user_decoder())
   use token <- decode.field("token", decode.string)
-  decode.success(AuthResponse(user:, token:))
+  decode.success(AuthenticationResponse(user:, token:))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -102,8 +103,8 @@ fn post_json(
   url: String,
   body: json.Json,
   decoder: Decoder(a),
-  on_response: fn(Result(a, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(a, ApiError)) -> message,
+) -> Effect(message) {
   post_json_with_token(url, body, None, decoder, on_response)
 }
 
@@ -112,112 +113,91 @@ fn post_json_with_token(
   body: json.Json,
   token: Option(String),
   decoder: Decoder(a),
-  on_response: fn(Result(a, ApiError)) -> msg,
-) -> Effect(msg) {
-  effect.from(fn(dispatch) {
-    let body_string = json.to_string(body)
-
-    let assert Ok(req) = request.to(get_origin() <> url)
-    let req =
-      req
-      |> request.set_method(http.Post)
-      |> request.set_body(body_string)
-      |> request.set_header("content-type", "application/json")
-
-    let req = case token {
-      Some(t) if t != "" ->
-        request.set_header(req, "authorization", "Bearer " <> t)
-      None -> req
-      _ -> req
-    }
-
-    fetch.send(req)
-    |> promise.try_await(fetch.read_text_body)
-    |> promise.map(fn(result) {
-      let api_result = case result {
-        Ok(resp) -> handle_response(resp, decoder)
-        Error(_) -> Error(NetworkError("Request failed"))
-      }
-      dispatch(on_response(api_result))
-    })
-
-    Nil
-  })
+  on_response: fn(Result(a, ApiError)) -> message,
+) -> Effect(message) {
+  send_json(url, http.Post, Some(body), token, decoder, on_response)
 }
 
 fn delete_json(
   url: String,
   token: Option(String),
   decoder: Decoder(a),
-  on_response: fn(Result(a, ApiError)) -> msg,
-) -> Effect(msg) {
-  effect.from(fn(dispatch) {
-    let assert Ok(req) = request.to(get_origin() <> url)
-    let req = request.set_method(req, http.Delete)
-
-    let req = case token {
-      Some(t) if t != "" ->
-        request.set_header(req, "authorization", "Bearer " <> t)
-      None -> req
-      _ -> req
-    }
-
-    fetch.send(req)
-    |> promise.try_await(fetch.read_text_body)
-    |> promise.map(fn(result) {
-      let api_result = case result {
-        Ok(resp) -> handle_response(resp, decoder)
-        Error(_) -> Error(NetworkError("Request failed"))
-      }
-      dispatch(on_response(api_result))
-    })
-
-    Nil
-  })
+  on_response: fn(Result(a, ApiError)) -> message,
+) -> Effect(message) {
+  send_json(url, http.Delete, None, token, decoder, on_response)
 }
 
 fn get_json(
   url: String,
   token: Option(String),
   decoder: Decoder(a),
-  on_response: fn(Result(a, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(a, ApiError)) -> message,
+) -> Effect(message) {
+  send_json(url, http.Get, None, token, decoder, on_response)
+}
+
+/// Parse an absolute request URL without crashing on an invalid origin.
+@internal
+pub fn parse_request_url(
+  url: String,
+) -> Result(request.Request(String), ApiError) {
+  request.to(url)
+  |> result.map_error(fn(_) { NetworkError("Invalid request URL") })
+}
+
+fn send_json(
+  url: String,
+  method: http.Method,
+  body: Option(json.Json),
+  token: Option(String),
+  decoder: Decoder(a),
+  on_response: fn(Result(a, ApiError)) -> message,
+) -> Effect(message) {
   effect.from(fn(dispatch) {
-    let assert Ok(req) = request.to(get_origin() <> url)
+    case parse_request_url(get_origin() <> url) {
+      Error(error) -> dispatch(on_response(Error(error)))
+      Ok(request) -> {
+        let request = request.set_method(request, method)
+        let request = case body {
+          Some(body) ->
+            request
+            |> request.set_body(json.to_string(body))
+            |> request.set_header("content-type", "application/json")
+          None -> request
+        }
+        let request = case token {
+          Some(token) if token != "" ->
+            request.set_header(request, "authorization", "Bearer " <> token)
+          Some(_) | None -> request
+        }
 
-    let req = case token {
-      Some(t) if t != "" ->
-        request.set_header(req, "authorization", "Bearer " <> t)
-      None -> req
-      _ -> req
-    }
-
-    fetch.send(req)
-    |> promise.try_await(fetch.read_text_body)
-    |> promise.map(fn(result) {
-      let api_result = case result {
-        Ok(resp) -> handle_response(resp, decoder)
-        Error(_) -> Error(NetworkError("Request failed"))
+        fetch.send(request)
+        |> promise.try_await(fetch.read_text_body)
+        |> promise.map(fn(result) {
+          let api_result = case result {
+            Ok(response) -> handle_response(response, decoder)
+            Error(_) -> Error(NetworkError("Request failed"))
+          }
+          dispatch(on_response(api_result))
+        })
+        Nil
       }
-      dispatch(on_response(api_result))
-    })
-
-    Nil
+    }
   })
 }
 
 fn handle_response(
-  resp: Response(String),
+  response: Response(String),
   decoder: Decoder(a),
 ) -> Result(a, ApiError) {
-  case resp.status >= 200 && resp.status < 300 {
+  case response.status >= 200 && response.status < 300 {
     True -> {
-      case json.parse(resp.body, decoder) {
+      case json.parse(response.body, decoder) {
         Ok(data) -> Ok(data)
         Error(_) -> Error(DecodeError("Failed to parse response"))
       }
     }
-    False -> Error(ServerError(resp.status, resp.body))
+    False -> Error(ServerError(response.status, response.body))
   }
 }
 
@@ -228,12 +208,12 @@ fn handle_response(
 /// Get the backend's supported authentication methods.
 ///
 /// Keep password auth enabled if this optional capability probe fails.
-pub fn get_auth_config(
-  on_response: fn(Result(AuthConfig, ApiError)) -> msg,
-) -> Effect(msg) {
+pub fn get_authentication_configuration(
+  on_response: fn(Result(AuthenticationConfig, ApiError)) -> message,
+) -> Effect(message) {
   let decoder = {
-    use password_auth <- decode.field("password_auth", decode.bool)
-    decode.success(AuthConfig(password_auth:))
+    use password_authentication <- decode.field("password_auth", decode.bool)
+    decode.success(AuthenticationConfig(password_authentication:))
   }
 
   get_json(api_base <> "/auth/config", None, decoder, on_response)
@@ -244,8 +224,8 @@ pub fn register(
   email: String,
   password: String,
   display_name: String,
-  on_response: fn(Result(AuthResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(AuthenticationResponse, ApiError)) -> message,
+) -> Effect(message) {
   let body =
     json.object([
       #("email", json.string(email)),
@@ -256,7 +236,7 @@ pub fn register(
   post_json(
     api_base <> "/auth/register",
     body,
-    auth_response_decoder(),
+    authentication_response_decoder(),
     on_response,
   )
 }
@@ -265,8 +245,8 @@ pub fn register(
 pub fn login(
   email: String,
   password: String,
-  on_response: fn(Result(AuthResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(AuthenticationResponse, ApiError)) -> message,
+) -> Effect(message) {
   let body =
     json.object([
       #("email", json.string(email)),
@@ -276,7 +256,7 @@ pub fn login(
   post_json(
     api_base <> "/auth/login",
     body,
-    auth_response_decoder(),
+    authentication_response_decoder(),
     on_response,
   )
 }
@@ -284,8 +264,8 @@ pub fn login(
 /// Get current user
 pub fn get_me(
   token: String,
-  on_response: fn(Result(User, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(User, ApiError)) -> message,
+) -> Effect(message) {
   let user_wrapper_decoder = {
     use user <- decode.field("user", user_decoder())
     decode.success(user)
@@ -302,8 +282,8 @@ pub fn get_me(
 /// End the current session. An empty token means cookie authentication.
 pub fn logout(
   token: String,
-  on_response: fn(Result(LogoutResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(LogoutResponse, ApiError)) -> message,
+) -> Effect(message) {
   let decoder = {
     use message <- decode.field("message", decode.string)
     decode.success(LogoutResponse(message:))
@@ -324,6 +304,20 @@ pub fn logout(
 
 pub type Tenant {
   Tenant(id: String, name: String)
+}
+
+/// The two signing-secret slots supported by the server.
+pub type SecretSlot {
+  Primary
+  Standby
+}
+
+/// The server's secret-slot path segment.
+pub fn secret_slot_to_path(slot: SecretSlot) -> String {
+  case slot {
+    Primary -> "1"
+    Standby -> "2"
+  }
 }
 
 pub type TenantWithSecrets {
@@ -379,8 +373,8 @@ fn delete_response_decoder() -> Decoder(DeleteResponse) {
 /// List all tenants
 pub fn list_tenants(
   token: String,
-  on_response: fn(Result(TenantList, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(TenantList, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants",
     Some(token),
@@ -393,8 +387,8 @@ pub fn list_tenants(
 pub fn get_tenant(
   token: String,
   tenant_id: String,
-  on_response: fn(Result(TenantWithSecrets, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(TenantWithSecrets, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id,
     Some(token),
@@ -407,8 +401,8 @@ pub fn get_tenant(
 pub fn create_tenant(
   token: String,
   name: String,
-  on_response: fn(Result(TenantWithSecrets, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(TenantWithSecrets, ApiError)) -> message,
+) -> Effect(message) {
   let body = json.object([#("name", json.string(name))])
 
   post_json_with_token(
@@ -420,15 +414,19 @@ pub fn create_tenant(
   )
 }
 
-/// Regenerate a specific secret slot (1 or 2)
+/// Regenerate the selected signing-secret slot.
 pub fn regenerate_secret(
   token: String,
   tenant_id: String,
-  slot: Int,
-  on_response: fn(Result(RegenerateResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  slot: SecretSlot,
+  on_response: fn(Result(RegenerateResponse, ApiError)) -> message,
+) -> Effect(message) {
   let url =
-    api_base <> "/tenants/" <> tenant_id <> "/secrets/" <> int.to_string(slot)
+    api_base
+    <> "/tenants/"
+    <> tenant_id
+    <> "/secrets/"
+    <> secret_slot_to_path(slot)
 
   post_json_with_token(
     url,
@@ -443,8 +441,8 @@ pub fn regenerate_secret(
 pub fn delete_tenant(
   token: String,
   tenant_id: String,
-  on_response: fn(Result(DeleteResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(DeleteResponse, ApiError)) -> message,
+) -> Effect(message) {
   delete_json(
     api_base <> "/tenants/" <> tenant_id,
     Some(token),
@@ -472,8 +470,8 @@ pub type DocumentListResponse {
 
 pub type SessionInfo {
   SessionInfo(
-    current_sn: Int,
-    current_msn: Int,
+    current_sequence_number: Int,
+    current_minimum_sequence_number: Int,
     client_count: Int,
     client_ids: List(String),
     history_size: Int,
@@ -514,12 +512,12 @@ pub type SummaryListResponse {
   SummaryListResponse(summaries: List(SummaryItem))
 }
 
-pub type RefItem {
-  RefItem(ref: String, sha: String)
+pub type ReferenceItem {
+  ReferenceItem(reference: String, sha: String)
 }
 
-pub type RefListResponse {
-  RefListResponse(refs: List(RefItem))
+pub type ReferenceListResponse {
+  ReferenceListResponse(references: List(ReferenceItem))
 }
 
 pub type GitBlob {
@@ -574,14 +572,14 @@ fn document_list_response_decoder() -> Decoder(DocumentListResponse) {
 }
 
 fn session_info_decoder() -> Decoder(SessionInfo) {
-  use current_sn <- decode.field("current_sn", decode.int)
-  use current_msn <- decode.field("current_msn", decode.int)
+  use current_sequence_number <- decode.field("current_sn", decode.int)
+  use current_minimum_sequence_number <- decode.field("current_msn", decode.int)
   use client_count <- decode.field("client_count", decode.int)
   use client_ids <- decode.field("client_ids", decode.list(decode.string))
   use history_size <- decode.field("history_size", decode.int)
   decode.success(SessionInfo(
-    current_sn:,
-    current_msn:,
+    current_sequence_number:,
+    current_minimum_sequence_number:,
     client_count:,
     client_ids:,
     history_size:,
@@ -656,15 +654,15 @@ fn summary_list_response_decoder() -> Decoder(SummaryListResponse) {
   decode.success(SummaryListResponse(summaries:))
 }
 
-fn ref_item_decoder() -> Decoder(RefItem) {
-  use ref <- decode.field("ref", decode.string)
+fn reference_item_decoder() -> Decoder(ReferenceItem) {
+  use reference <- decode.field("ref", decode.string)
   use sha <- decode.field("sha", decode.string)
-  decode.success(RefItem(ref:, sha:))
+  decode.success(ReferenceItem(reference:, sha:))
 }
 
-fn ref_list_response_decoder() -> Decoder(RefListResponse) {
-  use refs <- decode.field("refs", decode.list(ref_item_decoder()))
-  decode.success(RefListResponse(refs:))
+fn reference_list_response_decoder() -> Decoder(ReferenceListResponse) {
+  use references <- decode.field("refs", decode.list(reference_item_decoder()))
+  decode.success(ReferenceListResponse(references:))
 }
 
 fn git_blob_decoder() -> Decoder(GitBlob) {
@@ -716,8 +714,8 @@ fn git_commit_response_decoder() -> Decoder(GitCommitResponse) {
 pub fn list_documents(
   token: String,
   tenant_id: String,
-  on_response: fn(Result(DocumentListResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(DocumentListResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id <> "/documents",
     Some(token),
@@ -730,8 +728,8 @@ pub fn get_document(
   token: String,
   tenant_id: String,
   document_id: String,
-  on_response: fn(Result(DocumentDetailResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(DocumentDetailResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id <> "/documents/" <> document_id,
     Some(token),
@@ -746,8 +744,8 @@ pub fn get_document_deltas(
   document_id: String,
   from: Int,
   limit: Int,
-  on_response: fn(Result(DeltaListResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(DeltaListResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base
       <> "/tenants/"
@@ -768,8 +766,8 @@ pub fn get_document_summaries(
   token: String,
   tenant_id: String,
   document_id: String,
-  on_response: fn(Result(SummaryListResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(SummaryListResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base
       <> "/tenants/"
@@ -783,15 +781,15 @@ pub fn get_document_summaries(
   )
 }
 
-pub fn get_document_refs(
+pub fn get_document_references(
   token: String,
   tenant_id: String,
-  on_response: fn(Result(RefListResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(ReferenceListResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id <> "/refs",
     Some(token),
-    ref_list_response_decoder(),
+    reference_list_response_decoder(),
     on_response,
   )
 }
@@ -800,8 +798,8 @@ pub fn get_admin_blob(
   token: String,
   tenant_id: String,
   sha: String,
-  on_response: fn(Result(GitBlobResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(GitBlobResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id <> "/git/blobs/" <> sha,
     Some(token),
@@ -815,8 +813,8 @@ pub fn get_admin_tree(
   tenant_id: String,
   sha: String,
   recursive: Bool,
-  on_response: fn(Result(GitTreeResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(GitTreeResponse, ApiError)) -> message,
+) -> Effect(message) {
   let url =
     api_base
     <> "/tenants/"
@@ -834,8 +832,8 @@ pub fn get_admin_commit(
   token: String,
   tenant_id: String,
   sha: String,
-  on_response: fn(Result(GitCommitResponse, ApiError)) -> msg,
-) -> Effect(msg) {
+  on_response: fn(Result(GitCommitResponse, ApiError)) -> message,
+) -> Effect(message) {
   get_json(
     api_base <> "/tenants/" <> tenant_id <> "/git/commits/" <> sha,
     Some(token),

@@ -25,8 +25,9 @@ pub fn parse(uri: Uri) -> Route {
     ["admin", "dashboard"] -> Dashboard
     ["admin", "tenants"] -> Tenants
     ["admin", "tenants", "new"] -> TenantNew
-    ["admin", "tenants", tid, "documents"] -> DocumentList(tid)
-    ["admin", "tenants", tid, "documents", did] -> DocumentDetail(tid, did)
+    ["admin", "tenants", tenant_id, "documents"] -> DocumentList(tenant_id)
+    ["admin", "tenants", tenant_id, "documents", document_id] ->
+      DocumentDetail(tenant_id, document_id)
     ["admin", "tenants", id] -> TenantDetail(id)
     _ -> NotFound
   }
@@ -41,8 +42,9 @@ pub fn to_path(route: Route) -> String {
     Tenants -> "/admin/tenants"
     TenantNew -> "/admin/tenants/new"
     TenantDetail(id) -> "/admin/tenants/" <> id
-    DocumentList(tid) -> "/admin/tenants/" <> tid <> "/documents"
-    DocumentDetail(tid, did) -> "/admin/tenants/" <> tid <> "/documents/" <> did
+    DocumentList(tenant_id) -> "/admin/tenants/" <> tenant_id <> "/documents"
+    DocumentDetail(tenant_id, document_id) ->
+      "/admin/tenants/" <> tenant_id <> "/documents/" <> document_id
     NotFound -> "/admin/404"
   }
 }

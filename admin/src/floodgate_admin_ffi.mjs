@@ -3,8 +3,8 @@ import { Some, None } from "../gleam_stdlib/gleam/option.mjs";
 const TOKEN_KEY = "floodgate_admin:session_token";
 
 export function get_query_param(name) {
-  const params = new URLSearchParams(window.location.search);
-  const value = params.get(name);
+  const parameters = new URLSearchParams(window.location.search);
+  const value = parameters.get(name);
   if (value) {
     return new Some(value);
   }
@@ -27,9 +27,9 @@ export function set_document_title(title) {
 // once Lustre has committed the new view (used by the document tab pattern).
 export function focus_element(id) {
   requestAnimationFrame(() => {
-    const el = document.getElementById(id);
-    if (el) {
-      el.focus();
+    const element = document.getElementById(id);
+    if (element) {
+      element.focus();
     }
   });
 }

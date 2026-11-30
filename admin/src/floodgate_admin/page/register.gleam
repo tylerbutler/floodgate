@@ -1,12 +1,10 @@
 //// Floodgate admin registration page.
 
 import gleam/option.{type Option, None, Some}
-import lustre/attribute.{class, disabled, for, id, placeholder, type_, value}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{
-  a, button, div, form, h1, input, label, p, span, text,
-}
+import lustre/element/html
 import lustre/event
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -57,7 +55,7 @@ pub fn get_pending_submit(model: Model) -> Option(SubmitData) {
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   UpdateEmail(String)
   UpdatePassword(String)
   UpdateConfirmPassword(String)
@@ -74,8 +72,8 @@ pub type SubmitData {
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     UpdateEmail(email) -> #(Model(..model, email: email), effect.none())
 
     UpdatePassword(password) -> #(
@@ -124,84 +122,93 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn view(model: Model) -> Element(Msg) {
-  div([class("auth-page register-page")], [
-    div([class("auth-card")], [
-      h1([class("auth-title")], [text("Create Account")]),
+pub fn view(model: Model) -> Element(Message) {
+  html.div([attribute.class("auth-page register-page")], [
+    html.div([attribute.class("auth-card")], [
+      html.h1([attribute.class("auth-title")], [html.text("Create Account")]),
       view_error(model.error),
-      form([class("auth-form"), event.on_submit(fn(_) { Submit })], [
-        div([class("form-group")], [
-          label([for("display_name")], [text("Display Name")]),
-          input([
-            type_("text"),
-            id("display_name"),
-            placeholder("Your name"),
-            value(model.display_name),
-            event.on_input(UpdateDisplayName),
+      html.form(
+        [attribute.class("auth-form"), event.on_submit(fn(_) { Submit })],
+        [
+          html.div([attribute.class("form-group")], [
+            html.label([attribute.for("display_name")], [
+              html.text("Display Name"),
+            ]),
+            html.input([
+              attribute.type_("text"),
+              attribute.id("display_name"),
+              attribute.placeholder("Your name"),
+              attribute.value(model.display_name),
+              event.on_input(UpdateDisplayName),
+            ]),
           ]),
-        ]),
-        div([class("form-group")], [
-          label([for("email")], [text("Email")]),
-          input([
-            type_("email"),
-            id("email"),
-            placeholder("you@example.com"),
-            value(model.email),
-            event.on_input(UpdateEmail),
-            attribute.required(True),
+          html.div([attribute.class("form-group")], [
+            html.label([attribute.for("email")], [html.text("Email")]),
+            html.input([
+              attribute.type_("email"),
+              attribute.id("email"),
+              attribute.placeholder("you@example.com"),
+              attribute.value(model.email),
+              event.on_input(UpdateEmail),
+              attribute.required(True),
+            ]),
           ]),
-        ]),
-        div([class("form-group")], [
-          label([for("password")], [text("Password")]),
-          input([
-            type_("password"),
-            id("password"),
-            placeholder("At least 8 characters"),
-            value(model.password),
-            event.on_input(UpdatePassword),
-            attribute.required(True),
-            attribute.attribute("minlength", "8"),
+          html.div([attribute.class("form-group")], [
+            html.label([attribute.for("password")], [html.text("Password")]),
+            html.input([
+              attribute.type_("password"),
+              attribute.id("password"),
+              attribute.placeholder("At least 8 characters"),
+              attribute.value(model.password),
+              event.on_input(UpdatePassword),
+              attribute.required(True),
+              attribute.attribute("minlength", "8"),
+            ]),
           ]),
-        ]),
-        div([class("form-group")], [
-          label([for("confirm_password")], [text("Confirm Password")]),
-          input([
-            type_("password"),
-            id("confirm_password"),
-            placeholder("Confirm your password"),
-            value(model.confirm_password),
-            event.on_input(UpdateConfirmPassword),
-            attribute.required(True),
+          html.div([attribute.class("form-group")], [
+            html.label([attribute.for("confirm_password")], [
+              html.text("Confirm Password"),
+            ]),
+            html.input([
+              attribute.type_("password"),
+              attribute.id("confirm_password"),
+              attribute.placeholder("Confirm your password"),
+              attribute.value(model.confirm_password),
+              event.on_input(UpdateConfirmPassword),
+              attribute.required(True),
+            ]),
           ]),
-        ]),
-        button(
-          [
-            type_("submit"),
-            class("btn btn-primary"),
-            disabled(model.loading),
-          ],
-          [
-            case model.loading {
-              True -> text("Creating account...")
-              False -> text("Create Account")
-            },
-          ],
-        ),
-      ]),
-      p([class("auth-footer")], [
-        text("Already have an account? "),
-        a([attribute.href("/admin/login")], [text("Sign in")]),
+          html.button(
+            [
+              attribute.type_("submit"),
+              attribute.class("btn btn-primary"),
+              attribute.disabled(model.loading),
+            ],
+            [
+              case model.loading {
+                True -> html.text("Creating account...")
+                False -> html.text("Create Account")
+              },
+            ],
+          ),
+        ],
+      ),
+      html.p([attribute.class("auth-footer")], [
+        html.text("Already have an account? "),
+        html.a([attribute.href("/admin/login")], [html.text("Sign in")]),
       ]),
     ]),
   ])
 }
 
-fn view_error(error: Option(String)) -> Element(Msg) {
+fn view_error(error: Option(String)) -> Element(Message) {
   case error {
     Some(message) ->
-      div([class("alert alert-error"), attribute.role("alert")], [
-        span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-        span([class("alert-message")], [text(message)]),
+      html.div([attribute.class("alert alert-error"), attribute.role("alert")], [
+        html.span([attribute.class("alert-icon"), attribute.aria_hidden(True)], [
+          html.text("!"),
+        ]),
+        html.span([attribute.class("alert-message")], [html.text(message)]),
       ])
     None -> element.none()
   }

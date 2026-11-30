@@ -3,12 +3,10 @@
 import gleam/int
 import gleam/list
 import gleam/string
-import lustre/attribute.{class, href}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{
-  a, div, h1, input, label, li, option, p, select, span, text, ul,
-}
+import lustre/element/html
 import lustre/event
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -27,9 +25,9 @@ pub type PageState {
 
 /// Client-side ordering for the loaded tenant list.
 pub type SortKey {
-  NameAsc
-  NameDesc
-  IdAsc
+  NameAscending
+  NameDescending
+  IdAscending
 }
 
 pub type Model {
@@ -37,14 +35,14 @@ pub type Model {
 }
 
 pub fn init() -> Model {
-  Model(tenants: [], state: Loading, search: "", sort: NameAsc)
+  Model(tenants: [], state: Loading, search: "", sort: NameAscending)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   LoadTenants
   TenantsLoaded(List(Tenant))
   LoadError(String)
@@ -57,8 +55,8 @@ pub type Msg {
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     LoadTenants -> {
       #(Model(..model, state: Loading), effect.none())
     }
@@ -87,17 +85,17 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
 fn parse_sort(raw: String) -> SortKey {
   case raw {
-    "name-desc" -> NameDesc
-    "id-asc" -> IdAsc
-    _ -> NameAsc
+    "name-desc" -> NameDescending
+    "id-asc" -> IdAscending
+    _ -> NameAscending
   }
 }
 
 fn sort_value(sort: SortKey) -> String {
   case sort {
-    NameAsc -> "name-asc"
-    NameDesc -> "name-desc"
-    IdAsc -> "id-asc"
+    NameAscending -> "name-asc"
+    NameDescending -> "name-desc"
+    IdAscending -> "id-asc"
   }
 }
 
@@ -110,18 +108,18 @@ pub fn visible_tenants(
 ) -> List(Tenant) {
   let needle = string.lowercase(string.trim(search))
   tenants
-  |> list.filter(fn(t) {
+  |> list.filter(fn(tenant) {
     needle == ""
-    || string.contains(string.lowercase(t.name), needle)
-    || string.contains(string.lowercase(t.id), needle)
+    || string.contains(string.lowercase(tenant.name), needle)
+    || string.contains(string.lowercase(tenant.id), needle)
   })
   |> list.sort(fn(a, b) {
     case sort {
-      NameAsc ->
+      NameAscending ->
         string.compare(string.lowercase(a.name), string.lowercase(b.name))
-      NameDesc ->
+      NameDescending ->
         string.compare(string.lowercase(b.name), string.lowercase(a.name))
-      IdAsc -> string.compare(a.id, b.id)
+      IdAscending -> string.compare(a.id, b.id)
     }
   })
 }
@@ -130,65 +128,90 @@ pub fn visible_tenants(
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn view(model: Model) -> Element(Msg) {
-  div([class("page tenants-page")], [
-    div([class("page-header")], [
-      h1([class("page-title")], [text("Tenants")]),
-      a([class("btn btn-primary"), href("/admin/tenants/new")], [
-        text("Create Tenant"),
-      ]),
+pub fn view(model: Model) -> Element(Message) {
+  html.div([attribute.class("page tenants-page")], [
+    html.div([attribute.class("page-header")], [
+      html.h1([attribute.class("page-title")], [html.text("Tenants")]),
+      html.a(
+        [
+          attribute.class("btn btn-primary"),
+          attribute.href("/admin/tenants/new"),
+        ],
+        [
+          html.text("Create Tenant"),
+        ],
+      ),
     ]),
     view_content(model),
   ])
 }
 
-fn view_content(model: Model) -> Element(Msg) {
+fn view_content(model: Model) -> Element(Message) {
   case model.state {
     Loading ->
-      div([class("loading-state"), attribute.role("status")], [
-        p([], [text("Loading tenants...")]),
+      html.div([attribute.class("loading-state"), attribute.role("status")], [
+        html.p([], [html.text("Loading tenants...")]),
       ])
 
     Error(message) ->
-      div([class("error-state")], [
-        div([class("alert alert-error"), attribute.role("alert")], [
-          span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-          span([class("alert-message")], [text(message)]),
-        ]),
-        html.button([class("btn btn-primary"), event.on_click(Retry)], [
-          text("Retry"),
-        ]),
+      html.div([attribute.class("error-state")], [
+        html.div(
+          [attribute.class("alert alert-error"), attribute.role("alert")],
+          [
+            html.span(
+              [attribute.class("alert-icon"), attribute.aria_hidden(True)],
+              [html.text("!")],
+            ),
+            html.span([attribute.class("alert-message")], [html.text(message)]),
+          ],
+        ),
+        html.button(
+          [attribute.class("btn btn-primary"), event.on_click(Retry)],
+          [
+            html.text("Retry"),
+          ],
+        ),
       ])
 
     Loaded ->
       case model.tenants {
         [] ->
-          div([class("empty-state card")], [
-            p([], [text("No tenants registered yet.")]),
-            a([class("btn btn-primary"), href("/admin/tenants/new")], [
-              text("Create Your First Tenant"),
-            ]),
+          html.div([attribute.class("empty-state card")], [
+            html.p([], [html.text("No tenants registered yet.")]),
+            html.a(
+              [
+                attribute.class("btn btn-primary"),
+                attribute.href("/admin/tenants/new"),
+              ],
+              [
+                html.text("Create Your First Tenant"),
+              ],
+            ),
           ])
 
         tenants -> {
           let total = list.length(tenants)
           let shown = visible_tenants(tenants, model.search, model.sort)
-          div([class("tenant-table card")], [
+          html.div([attribute.class("tenant-table card")], [
             view_controls(model),
             view_result_count(list.length(shown), total),
             case shown {
               [] ->
-                p([class("no-results")], [
-                  text("No tenants match \"" <> model.search <> "\"."),
+                html.p([attribute.class("no-results")], [
+                  html.text("No tenants match \"" <> model.search <> "\"."),
                 ])
               rows ->
-                ul(
-                  [class("tenant-list")],
+                html.ul(
+                  [attribute.class("tenant-list")],
                   list.map(rows, fn(tenant) {
-                    li([class("tenant-row")], [
-                      a([href("/admin/tenants/" <> tenant.id)], [
-                        span([class("tenant-name")], [text(tenant.name)]),
-                        span([class("tenant-id")], [text(tenant.id)]),
+                    html.li([attribute.class("tenant-row")], [
+                      html.a([attribute.href("/admin/tenants/" <> tenant.id)], [
+                        html.span([attribute.class("tenant-name")], [
+                          html.text(tenant.name),
+                        ]),
+                        html.span([attribute.class("tenant-id")], [
+                          html.text(tenant.id),
+                        ]),
                       ]),
                     ])
                   }),
@@ -200,25 +223,25 @@ fn view_content(model: Model) -> Element(Msg) {
   }
 }
 
-fn view_controls(model: Model) -> Element(Msg) {
-  div([class("list-controls")], [
-    div([class("control control-search")], [
-      label([attribute.for("tenant-search")], [text("Search tenants")]),
-      input([
+fn view_controls(model: Model) -> Element(Message) {
+  html.div([attribute.class("list-controls")], [
+    html.div([attribute.class("control control-search")], [
+      html.label([attribute.for("tenant-search")], [html.text("Search tenants")]),
+      html.input([
         attribute.id("tenant-search"),
-        class("search-input"),
+        attribute.class("search-input"),
         attribute.type_("search"),
         attribute.value(model.search),
         attribute.placeholder("Filter by name or ID"),
         event.on_input(UpdateSearch),
       ]),
     ]),
-    div([class("control")], [
-      label([attribute.for("tenant-sort")], [text("Sort")]),
-      select(
+    html.div([attribute.class("control")], [
+      html.label([attribute.for("tenant-sort")], [html.text("Sort")]),
+      html.select(
         [
           attribute.id("tenant-sort"),
-          class("sort-select"),
+          attribute.class("sort-select"),
           event.on_change(UpdateSort),
         ],
         [
@@ -235,14 +258,14 @@ fn sort_option(
   value: String,
   label_text: String,
   current: SortKey,
-) -> Element(Msg) {
-  option(
+) -> Element(Message) {
+  html.option(
     [attribute.value(value), attribute.selected(value == sort_value(current))],
     label_text,
   )
 }
 
-fn view_result_count(shown: Int, total: Int) -> Element(Msg) {
+fn view_result_count(shown: Int, total: Int) -> Element(Message) {
   let text_value = case shown == total {
     True -> int.to_string(total) <> " tenant" <> plural(total)
     False ->
@@ -252,7 +275,9 @@ fn view_result_count(shown: Int, total: Int) -> Element(Msg) {
       <> " tenant"
       <> plural(total)
   }
-  p([class("list-result-count"), attribute.role("status")], [text(text_value)])
+  html.p([attribute.class("list-result-count"), attribute.role("status")], [
+    html.text(text_value),
+  ])
 }
 
 fn plural(count: Int) -> String {

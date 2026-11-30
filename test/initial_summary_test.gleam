@@ -3,13 +3,16 @@ import floodgate/initial_summary
 import floodgate/memory_store
 import floodgate/store
 import gleam/json
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit/should
 
-pub fn persists_whole_summary_as_historian_graph_test() {
-  let storage = memory_store.new()
-  store.open(storage)
+pub fn persists_whole_summary_as_historian_graph_test() -> Nil {
+  let storage = {
+    memory_store.new() |> should.be_ok
+  }
+  { store.open(storage) |> should.be_ok }
   let tenant = "initial-summary-tenant"
   let document_id = "initial-summary-doc"
   let body =
@@ -68,7 +71,7 @@ pub fn persists_whole_summary_as_historian_graph_test() {
   // can only leave it lagging rather than pointing at a summary the session
   // never accepted.
   git.get_ref(storage, tenant, git.summary_ref(document_id))
-  |> should.equal(Error(Nil))
+  |> should.equal(Error(store.NotFound))
 
   let assert Ok(commit_body) =
     git.fetch(storage, store.topic(tenant, document_id), commit_sha)
@@ -90,9 +93,11 @@ pub fn persists_whole_summary_as_historian_graph_test() {
 /// `entries` array. Levee's `process_initial_summary/3` matches on
 /// `%{"type" => 1, "tree" => tree}`, so floodgate has to persist that shape too
 /// or `levee-client` containers cannot be created.
-pub fn persists_fluid_summary_tree_shape_test() {
-  let storage = memory_store.new()
-  store.open(storage)
+pub fn persists_fluid_summary_tree_shape_test() -> Nil {
+  let storage = {
+    memory_store.new() |> should.be_ok
+  }
+  { store.open(storage) |> should.be_ok }
   let tenant = "fluid-shape-tenant"
   let document_id = "fluid-shape-doc"
 
@@ -147,14 +152,16 @@ pub fn persists_fluid_summary_tree_shape_test() {
   // can only leave it lagging rather than pointing at a summary the session
   // never accepted.
   git.get_ref(storage, tenant, git.summary_ref(document_id))
-  |> should.equal(Error(Nil))
+  |> should.equal(Error(store.NotFound))
 }
 
 /// A blob's `content` is `unknown` in the Fluid types; levee re-encodes a
 /// non-string with `Jason.encode!/1` rather than rejecting it.
-pub fn accepts_non_string_fluid_blob_content_test() {
-  let storage = memory_store.new()
-  store.open(storage)
+pub fn accepts_non_string_fluid_blob_content_test() -> Nil {
+  let storage = {
+    memory_store.new() |> should.be_ok
+  }
+  { store.open(storage) |> should.be_ok }
   let body =
     json.object([
       #(
@@ -191,16 +198,88 @@ pub fn accepts_non_string_fluid_blob_content_test() {
 
   let assert Ok(Some(_)) =
     initial_summary.persist(storage, "json-content", body, 0)
+  Nil
 }
 
-pub fn accepts_document_create_without_summary_test() {
-  initial_summary.persist(memory_store.new(), "no-summary", "{}", 0)
+pub fn accepts_document_create_without_summary_test() -> Nil {
+  initial_summary.persist(
+    { memory_store.new() |> should.be_ok },
+    "no-summary",
+    "{}",
+    0,
+  )
   |> should.equal(Ok(None))
 }
 
-pub fn rejects_blob_as_summary_root_test() {
+pub fn rejects_blob_as_summary_root_test() -> Nil {
   let body =
     "{\"summary\":{\"type\":\"blob\",\"content\":\"invalid\",\"encoding\":\"utf-8\"}}"
-  initial_summary.persist(memory_store.new(), "invalid-summary", body, 0)
-  |> should.equal(Error(Nil))
+  initial_summary.persist(
+    { memory_store.new() |> should.be_ok },
+    "invalid-summary",
+    body,
+    0,
+  )
+  |> should.equal(Error(initial_summary.InvalidSummary))
+}
+
+pub fn initial_summary_write_failure_is_not_invalid_input_test() -> Nil {
+  let backend = memory_store.new() |> should.be_ok
+  let failing = store.Backend(..backend, put_object: fn(_, _, _) { Error(Nil) })
+  initial_summary.persist(
+    failing,
+    store.topic("unavailable-summary", "document"),
+    "{\"summary\":{\"type\":\"tree\",\"entries\":[]}}",
+    0,
+  )
+  |> should.equal(Error(initial_summary.StorageUnavailable))
+}
+
+pub fn rejects_ambiguous_or_missing_entry_sources_test() -> Nil {
+  list.each(
+    [
+      "{\"summary\":{\"type\":\"tree\",\"entries\":[{\"path\":\"file\",\"type\":\"blob\"}]}}",
+      "{\"summary\":{\"type\":\"tree\",\"entries\":[{\"path\":\"file\",\"type\":\"blob\",\"id\":\"existing\",\"value\":{\"type\":\"blob\",\"content\":\"value\"}}]}}",
+    ],
+    fn(body) {
+      initial_summary.persist(
+        { memory_store.new() |> should.be_ok },
+        "invalid-entry",
+        body,
+        0,
+      )
+      |> should.equal(Error(initial_summary.InvalidSummary))
+    },
+  )
+}
+
+pub fn accepts_an_entry_referencing_a_stored_object_test() -> Nil {
+  let storage = {
+    memory_store.new() |> should.be_ok
+  }
+  let topic = store.topic("reference-tenant", "reference-document")
+  let assert Ok(blob) =
+    git.create(storage, topic, "blobs", "{\"content\":\"stored\"}")
+  let body =
+    json.object([
+      #(
+        "summary",
+        json.object([
+          #("type", json.string("tree")),
+          #(
+            "entries",
+            json.preprocessed_array([
+              json.object([
+                #("path", json.string("file")),
+                #("type", json.string("blob")),
+                #("id", json.string(blob)),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    ])
+    |> json.to_string
+  let assert Ok(Some(_)) = initial_summary.persist(storage, topic, body, 0)
+  Nil
 }

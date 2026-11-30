@@ -4,6 +4,7 @@
 //// and embedding, and proves that runtime consumers do not depend on ETS.
 
 import floodgate/admin_auth.{type AdminSession, type AdminUser}
+import floodgate/safe_call
 import floodgate/store
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Subject}
@@ -11,6 +12,7 @@ import gleam/list
 import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
+import gleam/result
 
 type State {
   State(
@@ -32,7 +34,7 @@ type State {
   )
 }
 
-pub type Msg {
+pub type Message {
   PutDocument(String, Subject(Nil))
   HasDocument(String, Subject(Bool))
   PutOp(String, Int, String, Subject(Nil))
@@ -63,14 +65,14 @@ pub type Msg {
 }
 
 /// Allocate a fresh name for a memory store actor.
-pub fn new_name() -> process.Name(Msg) {
+pub fn new_name() -> process.Name(Message) {
   process.new_name("floodgate_memory_store")
 }
 
 /// Start the store actor under `name`.
 pub fn start_named(
-  name: process.Name(Msg),
-) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
+  name: process.Name(Message),
+) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   actor.new(State(
     dict.new(),
     dict.new(),
@@ -94,8 +96,8 @@ pub fn start_named(
 /// actor's death left every `store.*` call in the runtime timing out forever
 /// with nothing to restart it.
 pub fn child_spec(
-  name: process.Name(Msg),
-) -> supervision.ChildSpecification(Subject(Msg)) {
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(Subject(Message)) {
   supervision.worker(fn() { start_named(name) })
 }
 
@@ -109,16 +111,16 @@ pub fn supervised() -> store.Backend {
 /// A supervised backend over the actor named `name`, which need not be running
 /// yet. Callers that need to observe the actor itself — supervision tests —
 /// allocate the name with `new_name` and keep it.
-pub fn from_name(name: process.Name(Msg)) -> store.Backend {
+pub fn from_name(name: process.Name(Message)) -> store.Backend {
   backend(name, fn(builder) { static_supervisor.add(builder, child_spec(name)) })
 }
 
 /// An *unsupervised* in-memory backend, with the actor started eagerly. For
 /// tests and embedding; a runtime should prefer `supervised`.
-pub fn new() -> store.Backend {
+pub fn new() -> Result(store.Backend, actor.StartError) {
   let name = new_name()
-  let assert Ok(_) = start_named(name)
-  backend(name, fn(builder) { builder })
+  use _ <- result.try(start_named(name))
+  Ok(backend(name, fn(builder) { builder }))
 }
 
 /// The storage boundary over the actor registered at `name`.
@@ -127,96 +129,116 @@ pub fn new() -> store.Backend {
 /// `Subject`, so a supervised restart — which produces a new pid — is invisible
 /// to holders of this `Backend`.
 fn backend(
-  name: process.Name(Msg),
+  name: process.Name(Message),
   supervise: fn(static_supervisor.Builder) -> static_supervisor.Builder,
 ) -> store.Backend {
   let subject = fn() { process.named_subject(name) }
 
   store.Backend(
     supervise: supervise,
-    open: fn() { Nil },
-    put_document: fn(topic) {
-      Ok(process.call(subject(), 1000, PutDocument(topic, _)))
-    },
-    has_document: fn(topic) {
-      process.call(subject(), 1000, HasDocument(topic, _))
-    },
+    open: fn() { process.subject_owner(subject()) |> result.map(fn(_) { Nil }) },
+    put_document: fn(topic) { call(subject(), PutDocument(topic, _)) },
+    has_document: fn(topic) { call(subject(), HasDocument(topic, _)) },
     put_op: fn(topic, sequence_number, contents) {
-      Ok(
-        process.call(subject(), 1000, PutOp(topic, sequence_number, contents, _)),
-      )
+      call(subject(), PutOp(topic, sequence_number, contents, _))
     },
-    get_ops: fn(topic) { process.call(subject(), 1000, GetOps(topic, _)) },
+    get_ops: fn(topic) { call(subject(), GetOps(topic, _)) },
     put_summary: fn(topic, summary, sequence_number) {
-      Ok(
-        process.call(subject(), 1000, PutSummary(
-          topic,
-          summary,
-          sequence_number,
-          _,
-        )),
-      )
+      call(subject(), PutSummary(topic, summary, sequence_number, _))
     },
     get_summary: fn(topic) {
-      process.call(subject(), 1000, GetSummary(topic, _))
+      call(subject(), GetSummary(topic, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
     put_object: fn(topic, sha, data) {
-      Ok(process.call(subject(), 1000, PutObject(topic, sha, data, _)))
+      call(subject(), PutObject(topic, sha, data, _))
     },
     get_object: fn(topic, sha) {
-      process.call(subject(), 1000, GetObject(topic, sha, _))
+      call(subject(), GetObject(topic, sha, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
     put_ref: fn(tenant, ref, sha) {
-      Ok(process.call(subject(), 1000, PutRef(tenant, ref, sha, _)))
+      call(subject(), PutRef(tenant, ref, sha, _))
     },
     create_ref: fn(tenant, ref, sha) {
-      Ok(process.call(subject(), 1000, CreateRef(tenant, ref, sha, _)))
+      call(subject(), CreateRef(tenant, ref, sha, _))
     },
-    delete_ref: fn(tenant, ref) {
-      Ok(process.call(subject(), 1000, DeleteRef(tenant, ref, _)))
-    },
+    delete_ref: fn(tenant, ref) { call(subject(), DeleteRef(tenant, ref, _)) },
     get_ref: fn(tenant, ref) {
-      process.call(subject(), 1000, GetRef(tenant, ref, _))
+      call(subject(), GetRef(tenant, ref, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
-    list_refs: fn(tenant) { process.call(subject(), 1000, ListRefs(tenant, _)) },
-    create_tenant: fn(name) {
-      process.call(subject(), 1000, CreateTenant(name, _))
+    list_refs: fn(tenant) { call(subject(), ListRefs(tenant, _)) },
+    create_tenant: fn(name) { call(subject(), CreateTenant(name, _)) },
+    get_tenant: fn(id) {
+      call(subject(), GetTenant(id, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
-    get_tenant: fn(id) { process.call(subject(), 1000, GetTenant(id, _)) },
     get_tenant_secrets: fn(id) {
-      process.call(subject(), 1000, GetTenantSecrets(id, _))
+      call(subject(), GetTenantSecrets(id, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
     regenerate_tenant_secret: fn(id, slot) {
-      process.call(subject(), 1000, RegenerateTenantSecret(id, slot, _))
+      call(subject(), RegenerateTenantSecret(id, slot, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
     register_tenant: fn(id, secret) {
-      process.call(subject(), 1000, RegisterTenant(id, secret, _))
+      call(subject(), RegisterTenant(id, secret, _))
     },
-    unregister_tenant: fn(id) {
-      process.call(subject(), 1000, UnregisterTenant(id, _))
-    },
-    tenant_exists: fn(id) { process.call(subject(), 1000, TenantExists(id, _)) },
-    list_tenants: fn() { process.call(subject(), 1000, ListTenants) },
-    put_admin_user: fn(user) {
-      process.call(subject(), 1000, PutAdminUser(user, _))
-    },
+    unregister_tenant: fn(id) { call(subject(), UnregisterTenant(id, _)) },
+    tenant_exists: fn(id) { call(subject(), TenantExists(id, _)) },
+    list_tenants: fn() { call(subject(), ListTenants) },
+    put_admin_user: fn(user) { call(subject(), PutAdminUser(user, _)) },
     get_admin_user: fn(id) {
-      process.call(subject(), 1000, GetAdminUser(id, _))
+      call(subject(), GetAdminUser(id, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
-    admin_user_count: fn() { process.call(subject(), 1000, AdminUserCount) },
+    admin_user_count: fn() { call(subject(), AdminUserCount) },
     put_admin_session: fn(session) {
-      process.call(subject(), 1000, PutAdminSession(session, _))
+      call(subject(), PutAdminSession(session, _))
     },
     get_admin_session: fn(id) {
-      process.call(subject(), 1000, GetAdminSession(id, _))
+      call(subject(), GetAdminSession(id, _))
+      |> result.map_error(fn(_) { store.Unavailable })
+      |> result.try(fn(value) {
+        result.map_error(value, fn(_) { store.NotFound })
+      })
     },
-    delete_admin_session: fn(id) {
-      process.call(subject(), 1000, DeleteAdminSession(id, _))
-    },
+    delete_admin_session: fn(id) { call(subject(), DeleteAdminSession(id, _)) },
   )
 }
 
-fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
+// Failure is not false absence. Reply ownership and monitor cleanup are shared
+// with session/storage calls, including when a named store disappears.
+fn call(
+  subject: Subject(Message),
+  make: fn(Subject(a)) -> Message,
+) -> Result(a, Nil) {
+  safe_call.call(subject, 1000, make) |> result.replace_error(Nil)
+}
+
+fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     PutDocument(topic, reply) -> {
       process.send(reply, Nil)

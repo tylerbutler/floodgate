@@ -2,7 +2,7 @@
 //// rebuilds it.
 ////
 //// Split out of `floodgate/session` so it has exactly one implementation shared
-//// by two callers: `floodgate/doc_actor`, which holds a `Doc` for a document
+//// by two callers: `floodgate/doc_actor`, which holds a `Document` for a document
 //// someone is using, and `floodgate/session`'s read-only fallback path, which
 //// answers questions about a document that has no actor without starting one.
 //// Before the per-document split those were the same code because there was one
@@ -21,9 +21,9 @@ import silt/object
 import spillway/sequencing
 import spillway/session_logic
 
-pub type Doc {
-  Doc(
-    seq: sequencing.SequenceState,
+pub type Document {
+  Document(
+    sequence_state: sequencing.SequenceState,
     /// Recent ops for `initialMessages`, **newest first** and capped at
     /// `max_history_size`, matching levee's `op_history`. Reversed at the two
     /// points it is handed out. It was previously oldest-first, uncapped, and
@@ -45,14 +45,17 @@ pub const max_history_size = 1000
 
 /// Prepend an op to a document's history and trim, via the same spillway helper
 /// levee's `Bridge.add_to_history` calls.
-pub fn remember(document: Doc, op: #(Int, String)) -> List(#(Int, String)) {
+pub fn remember(
+  document: Document,
+  op: #(Int, String),
+) -> List(#(Int, String)) {
   session_logic.add_to_history(op, document.history, max_history_size)
 }
 
 /// Two ops in sequence order — a summarize and its ack, which are always
 /// assigned and stored together.
 pub fn remember_both(
-  document: Doc,
+  document: Document,
   first: #(Int, String),
   second: #(Int, String),
 ) -> List(#(Int, String)) {
@@ -70,7 +73,7 @@ pub fn initial_messages(history: List(#(Int, String))) -> List(#(Int, String)) {
 
 /// Write clients whose durable join has no later durable leave.
 ///
-/// This must scan the complete op stream rather than `Doc.history`, which is
+/// This must scan the complete op stream rather than `Document.history`, which is
 /// deliberately capped. Application ops are ignored; only Floodgate-authored
 /// membership messages affect the active set.
 pub fn unmatched_clients(ops: List(#(Int, String))) -> List(String) {
@@ -116,7 +119,7 @@ fn membership_change(message: String) -> Option(#(Bool, String)) {
           }
         Error(_) -> None
       }
-    _ -> None
+    Ok(_) | Error(_) -> None
   }
 }
 
@@ -126,14 +129,16 @@ fn membership_change(message: String) -> Option(#(Bool, String)) {
 /// process or any prior in-memory state feeds into it — which is what makes the
 /// per-document actors disposable. `session` closes unmatched durable joins on
 /// the first connection after a cold start; sequence numbering never regresses.
-pub fn rehydrate(storage: store.Backend, topic: String) -> Doc {
-  let assert Ok(recovery) = recover(storage, topic)
-  recovery.document
+pub fn rehydrate(
+  storage: store.Backend,
+  topic: String,
+) -> Result(Document, git.PublicationError) {
+  recover(storage, topic) |> result.map(fn(recovery) { recovery.document })
 }
 
 pub type Recovery {
   Recovery(
-    document: Doc,
+    document: Document,
     commit_bodies: List(#(String, String)),
     warnings: List(String),
   )
@@ -144,7 +149,10 @@ pub fn recover(
   storage: store.Backend,
   topic: String,
 ) -> Result(Recovery, git.PublicationError) {
-  let ops = store.get_ops(storage, topic)
+  use ops <- result.try(
+    store.get_ops(storage, topic)
+    |> result.replace_error(git.StorageUnavailable),
+  )
   let last_sequence_number =
     list.fold(ops, 0, fn(highest, op) {
       case op.0 > highest {
@@ -152,7 +160,11 @@ pub fn recover(
         False -> highest
       }
     })
-  let pointer = store.get_summary(storage, topic) |> result.unwrap(#("", 0))
+  use pointer <- result.try(case store.get_summary(storage, topic) {
+    Ok(pointer) -> Ok(pointer)
+    Error(store.NotFound) -> Ok(#("", 0))
+    Error(store.Unavailable) -> Error(git.StorageUnavailable)
+  })
   use pointer_chain <- result.try(case pointer.0 {
     "" -> Ok([])
     sha -> git.recovery_chain(storage, topic, sha)
@@ -165,15 +177,20 @@ pub fn recover(
       {
         Ok("summaryAck") ->
           case acknowledged_summary(storage, topic, indexed, op) {
-            Error(reason) ->
+            Error(git.StorageUnavailable) -> Error(git.StorageUnavailable)
+            Error(git.CorruptPublication(reason)) ->
               Ok(#(selected.0, selected.1, [reason, ..selected.2]))
             Ok(#(candidate, bodies)) -> {
-              case candidate.1 == selected.0.1, candidate.0 == selected.0.0 {
-                True, False if selected.0.0 != "" ->
+              case
+                candidate.1 == selected.0.1
+                && candidate.0 != selected.0.0
+                && selected.0.0 != ""
+              {
+                True ->
                   Error(git.CorruptPublication(
                     "Conflicting publications at the same proposal sequence",
                   ))
-                _, _ ->
+                False ->
                   case candidate.1 > selected.0.1 || selected.0.0 == "" {
                     True -> Ok(#(candidate, bodies, selected.2))
                     False -> Ok(selected)
@@ -181,7 +198,7 @@ pub fn recover(
               }
             }
           }
-        _ -> Ok(selected)
+        Ok(_) | Error(_) -> Ok(selected)
       }
     }),
   )
@@ -191,8 +208,11 @@ pub fn recover(
     False -> last_sequence_number
   }
   Ok(Recovery(
-    Doc(
-      seq: sequencing.from_checkpoint(checkpoint, summary_sequence_number),
+    Document(
+      sequence_state: sequencing.from_checkpoint(
+        checkpoint,
+        summary_sequence_number,
+      ),
       // Newest first, and only as much as a live document would have kept.
       history: ops |> list.reverse |> list.take(max_history_size),
       summary: #(handle, summary_sequence_number),
@@ -209,54 +229,87 @@ fn acknowledged_summary(
   topic: String,
   ops: Dict(Int, String),
   op: #(Int, String),
-) -> Result(#(#(String, Int), List(#(String, String))), String) {
+) -> Result(#(#(String, Int), List(#(String, String))), git.PublicationError) {
   let envelope = {
     use client <- decode.field("clientId", decode.optional(decode.string))
-    use csn <- decode.field("clientSequenceNumber", decode.int)
-    use sn <- decode.field("sequenceNumber", decode.int)
+    use client_sequence_number <- decode.field(
+      "clientSequenceNumber",
+      decode.int,
+    )
+    use sequence_number <- decode.field("sequenceNumber", decode.int)
     use reference <- decode.field("referenceSequenceNumber", decode.int)
-    decode.success(#(client, csn, sn, reference))
+    decode.success(#(client, client_sequence_number, sequence_number, reference))
   }
-  use #(client, csn, sn, reference) <- result.try(
+  use #(client, client_sequence_number, sequence_number, reference) <- result.try(
     json.parse(op.1, envelope)
-    |> result.replace_error("Invalid summaryAck envelope"),
+    |> result.replace_error(git.CorruptPublication(
+      "Invalid summaryAck envelope",
+    )),
   )
-  use Nil <- result.try(case client == None && csn == -1 && sn == op.0 {
-    True -> Ok(Nil)
-    False -> Error("Summary acknowledgement is not server-authored")
-  })
+  use Nil <- result.try(
+    case
+      client == None && client_sequence_number == -1 && sequence_number == op.0
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(git.CorruptPublication(
+          "Summary acknowledgement is not server-authored",
+        ))
+    },
+  )
   let ack_contents = {
     use handle <- decode.field("handle", decode.string)
-    use proposal_sn <- decode.subfield(
+    use proposal_sequence_number <- decode.subfield(
       ["summaryProposal", "summarySequenceNumber"],
       decode.int,
     )
-    decode.success(#(handle, proposal_sn))
+    decode.success(#(handle, proposal_sequence_number))
   }
-  use #(handle, proposal_sn) <- result.try(contents(op.1, ack_contents))
-  use Nil <- result.try(case reference == proposal_sn && sn == proposal_sn + 1 {
-    True -> Ok(Nil)
-    False -> Error("Summary acknowledgement sequence fields disagree")
-  })
+  use #(handle, proposal_sequence_number) <- result.try(contents(
+    op.1,
+    ack_contents,
+  ))
+  use Nil <- result.try(
+    case
+      reference == proposal_sequence_number
+      && sequence_number == proposal_sequence_number + 1
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(git.CorruptPublication(
+          "Summary acknowledgement sequence fields disagree",
+        ))
+    },
+  )
   use proposal <- result.try(
-    dict.get(ops, proposal_sn)
-    |> result.replace_error("Summary acknowledgement has no proposal"),
+    dict.get(ops, proposal_sequence_number)
+    |> result.replace_error(git.CorruptPublication(
+      "Summary acknowledgement has no proposal",
+    )),
   )
   let proposal_envelope = {
     use kind <- decode.field("type", decode.string)
     use client <- decode.field("clientId", decode.string)
-    use sn <- decode.field("sequenceNumber", decode.int)
-    decode.success(#(kind, client, sn))
+    use sequence_number <- decode.field("sequenceNumber", decode.int)
+    decode.success(#(kind, client, sequence_number))
   }
-  use #(kind, client, sn) <- result.try(
+  use #(kind, client, sequence_number) <- result.try(
     json.parse(proposal, proposal_envelope)
-    |> result.replace_error("Invalid summary proposal envelope"),
+    |> result.replace_error(git.CorruptPublication(
+      "Invalid summary proposal envelope",
+    )),
   )
   use Nil <- result.try(
-    case kind == "summarize" && client != "" && sn == proposal_sn {
+    case
+      kind == "summarize"
+      && client != ""
+      && sequence_number == proposal_sequence_number
+    {
       True -> Ok(Nil)
       False ->
-        Error("Summary acknowledgement does not reference a summarize proposal")
+        Error(git.CorruptPublication(
+          "Summary acknowledgement does not reference a summarize proposal",
+        ))
     },
   )
   let proposal_contents = {
@@ -266,40 +319,52 @@ fn acknowledged_summary(
     decode.success(parents)
   }
   use parents <- result.try(contents(proposal, proposal_contents))
-  use chain <- result.try(
-    git.recovery_chain(storage, topic, handle)
-    |> result.map_error(fn(error) {
-      case error {
-        git.CorruptPublication(reason) -> reason
-        git.StorageUnavailable -> "Summary commit storage is unavailable"
-      }
-    }),
+  use chain <- result.try(git.recovery_chain(storage, topic, handle))
+  use #(_, body) <- result.try(
+    list.first(chain)
+    |> result.replace_error(git.CorruptPublication(
+      "Acknowledged commit chain is empty",
+    )),
   )
-  let assert Ok(#(_, body)) = list.first(chain)
-  let assert Ok(commit) = object.decode_commit(body)
+  use commit <- result.try(
+    object.decode_commit(body)
+    |> result.replace_error(git.CorruptPublication(
+      "Acknowledged commit is invalid",
+    )),
+  )
   case commit.parents == parents {
-    True -> Ok(#(#(handle, proposal_sn), chain))
-    False -> Error("Acknowledged commit parents disagree with its proposal")
+    True -> Ok(#(#(handle, proposal_sequence_number), chain))
+    False ->
+      Error(git.CorruptPublication(
+        "Acknowledged commit parents disagree with its proposal",
+      ))
   }
 }
 
-fn contents(message: String, decoder: decode.Decoder(a)) -> Result(a, String) {
+fn contents(
+  message: String,
+  decoder: decode.Decoder(a),
+) -> Result(a, git.PublicationError) {
   use value <- result.try(
     json.parse(
       message,
       decode.field("contents", decode.dynamic, decode.success),
     )
-    |> result.replace_error("Summary message has no contents"),
+    |> result.replace_error(git.CorruptPublication(
+      "Summary message has no contents",
+    )),
   )
   case decode.run(value, decoder) {
     Ok(value) -> Ok(value)
     Error(_) -> {
       use serialized <- result.try(
         decode.run(value, decode.string)
-        |> result.replace_error("Invalid summary contents"),
+        |> result.replace_error(git.CorruptPublication(
+          "Invalid summary contents",
+        )),
       )
       json.parse(serialized, decoder)
-      |> result.replace_error("Invalid summary contents")
+      |> result.replace_error(git.CorruptPublication("Invalid summary contents"))
     }
   }
 }
@@ -308,10 +373,26 @@ fn contents(message: String, decoder: decode.Decoder(a)) -> Result(a, String) {
 /// join-shaped reply carries. Deliberately storage-only: it must be answerable
 /// without starting an actor, since `session.exists` is reachable from
 /// unauthenticated REST paths.
-pub fn stored_document_exists(storage: store.Backend, topic: String) -> Bool {
-  store.has_document(storage, topic)
-  || store.get_ops(storage, topic) != []
-  || result.is_ok(store.get_summary(storage, topic))
+pub fn stored_document_exists(
+  storage: store.Backend,
+  topic: String,
+) -> Result(Bool, Nil) {
+  use marker <- result.try(store.has_document(storage, topic))
+  case marker {
+    True -> Ok(True)
+    False -> {
+      use ops <- result.try(store.get_ops(storage, topic))
+      case ops {
+        [_, ..] -> Ok(True)
+        [] ->
+          case store.get_summary(storage, topic) {
+            Ok(_) -> Ok(True)
+            Error(store.NotFound) -> Ok(False)
+            Error(store.Unavailable) -> Error(Nil)
+          }
+      }
+    }
+  }
 }
 
 @external(erlang, "floodgate_ffi", "now_ms")

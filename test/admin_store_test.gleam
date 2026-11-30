@@ -9,27 +9,30 @@ import gleeunit/should
 
 /// A fresh, unique on-disk data directory so each run starts from empty DETS —
 /// see `tenant_store_test.unique_dir` for why.
-fn unique_dir() -> String {
+fn unique_directory() -> String {
   "build/floodgate_admin_store_test/"
   <> { crypto.strong_random_bytes(8) |> bit_array.base16_encode }
 }
 
-pub fn shelf_backend_satisfies_admin_user_and_session_boundary_test() {
-  assert_admin_backend_contract(shelf_store.new(unique_dir()))
+pub fn shelf_backend_satisfies_admin_user_and_session_boundary_test() -> Nil {
+  assert_admin_backend_contract({
+    shelf_store.new(unique_directory()) |> should.be_ok
+  })
 }
 
-pub fn memory_backend_satisfies_admin_user_and_session_boundary_test() {
-  assert_admin_backend_contract(memory_store.new())
+pub fn memory_backend_satisfies_admin_user_and_session_boundary_test() -> Nil {
+  assert_admin_backend_contract({ memory_store.new() |> should.be_ok })
 }
 
 /// The same contract, run against both backends, matching
 /// `tenant_store_test.assert_tenant_backend_contract`'s pattern.
 fn assert_admin_backend_contract(backend: store.Backend) -> Nil {
   // Unknown users/sessions report absence consistently.
-  store.get_admin_user(backend, "no-such-github-id") |> should.equal(Error(Nil))
+  store.get_admin_user(backend, "no-such-github-id")
+  |> should.equal(Error(store.NotFound))
   store.get_admin_session(backend, "no-such-session")
-  |> should.equal(Error(Nil))
-  store.admin_user_count(backend) |> should.equal(0)
+  |> should.equal(Error(store.NotFound))
+  { store.admin_user_count(backend) |> should.be_ok } |> should.equal(0)
 
   // Put + get round-trips every field, keyed by the GitHub id (`user.id`).
   let user =
@@ -40,14 +43,14 @@ fn assert_admin_backend_contract(backend: store.Backend) -> Nil {
       "oc@example.com",
       100,
     )
-  store.put_admin_user(backend, user)
+  { store.put_admin_user(backend, user) |> should.be_ok }
   store.get_admin_user(backend, "1001") |> should.equal(Ok(user))
-  store.admin_user_count(backend) |> should.equal(1)
+  { store.admin_user_count(backend) |> should.be_ok } |> should.equal(1)
 
   // A second, distinct user is independent and is reflected in the count.
   let other = admin_auth.new_admin_user("2002", "other", "Other User", "", 200)
-  store.put_admin_user(backend, other)
-  store.admin_user_count(backend) |> should.equal(2)
+  { store.put_admin_user(backend, other) |> should.be_ok }
+  { store.admin_user_count(backend) |> should.be_ok } |> should.equal(2)
   store.get_admin_user(backend, "1001") |> should.equal(Ok(user))
   store.get_admin_user(backend, "2002") |> should.equal(Ok(other))
 
@@ -60,28 +63,31 @@ fn assert_admin_backend_contract(backend: store.Backend) -> Nil {
       "oc@example.com",
       100,
     )
-  store.put_admin_user(backend, updated_user)
+  { store.put_admin_user(backend, updated_user) |> should.be_ok }
   store.get_admin_user(backend, "1001") |> should.equal(Ok(updated_user))
-  store.admin_user_count(backend) |> should.equal(2)
+  { store.admin_user_count(backend) |> should.be_ok } |> should.equal(2)
 
   // Sessions: put + get round-trips, delete forgets it.
   let session = admin_auth.new_admin_session("1001", 1000, 604_800)
-  store.put_admin_session(backend, session)
+  { store.put_admin_session(backend, session) |> should.be_ok }
   store.get_admin_session(backend, session.id) |> should.equal(Ok(session))
 
-  store.delete_admin_session(backend, session.id)
-  store.get_admin_session(backend, session.id) |> should.equal(Error(Nil))
+  { store.delete_admin_session(backend, session.id) |> should.be_ok }
+  store.get_admin_session(backend, session.id)
+  |> should.equal(Error(store.NotFound))
 
   // Deleting an already-absent session is a no-op, not an error.
-  store.delete_admin_session(backend, "never-existed")
+  { store.delete_admin_session(backend, "never-existed") |> should.be_ok }
 }
 
 /// The shelf backend keeps admin users and sessions across a restart,
 /// simulated by re-opening the same data directory — matching
 /// `tenant_store_test.shelf_backend_persists_tenant_lifecycle_across_restart_test`.
-pub fn shelf_backend_persists_admin_users_and_sessions_across_restart_test() {
-  let dir = unique_dir()
-  let backend = shelf_store.new(dir)
+pub fn shelf_backend_persists_admin_users_and_sessions_across_restart_test() -> Nil {
+  let directory = unique_directory()
+  let backend = {
+    shelf_store.new(directory) |> should.be_ok
+  }
   let user =
     admin_auth.new_admin_user(
       "3003",
@@ -90,18 +96,22 @@ pub fn shelf_backend_persists_admin_users_and_sessions_across_restart_test() {
       "p@example.com",
       100,
     )
-  store.put_admin_user(backend, user)
+  { store.put_admin_user(backend, user) |> should.be_ok }
   let session = admin_auth.new_admin_session("3003", 1000, 604_800)
-  store.put_admin_session(backend, session)
+  { store.put_admin_session(backend, session) |> should.be_ok }
 
-  let reopened = shelf_store.new(dir)
+  let reopened = {
+    shelf_store.new(directory) |> should.be_ok
+  }
   store.get_admin_user(reopened, "3003") |> should.equal(Ok(user))
   store.get_admin_session(reopened, session.id) |> should.equal(Ok(session))
-  store.admin_user_count(reopened) |> should.equal(1)
+  { store.admin_user_count(reopened) |> should.be_ok } |> should.equal(1)
 }
 
-pub fn cookie_session_authorizes_admin_api_test() {
-  let backend = memory_store.new()
+pub fn cookie_session_authorizes_admin_api_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
   let user =
     admin_auth.new_admin_user(
       "cookie-user",
@@ -111,8 +121,8 @@ pub fn cookie_session_authorizes_admin_api_test() {
       1000,
     )
   let session = admin_auth.new_admin_session(user.id, 1000, 60)
-  store.put_admin_user(backend, user)
-  store.put_admin_session(backend, session)
+  { store.put_admin_user(backend, user) |> should.be_ok }
+  { store.put_admin_session(backend, session) |> should.be_ok }
 
   floodgate.admin_credentials_authorized(
     Error(Nil),
@@ -121,11 +131,14 @@ pub fn cookie_session_authorizes_admin_api_test() {
     backend,
     1059,
   )
+  |> should.be_ok
   |> should.be_true
 }
 
-pub fn expired_cookie_session_does_not_authorize_admin_api_test() {
-  let backend = memory_store.new()
+pub fn expired_cookie_session_does_not_authorize_admin_api_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
   let user =
     admin_auth.new_admin_user(
       "expired-user",
@@ -135,8 +148,8 @@ pub fn expired_cookie_session_does_not_authorize_admin_api_test() {
       1000,
     )
   let session = admin_auth.new_admin_session(user.id, 1000, 60)
-  store.put_admin_user(backend, user)
-  store.put_admin_session(backend, session)
+  { store.put_admin_user(backend, user) |> should.be_ok }
+  { store.put_admin_session(backend, session) |> should.be_ok }
 
   floodgate.admin_credentials_authorized(
     Error(Nil),
@@ -145,11 +158,30 @@ pub fn expired_cookie_session_does_not_authorize_admin_api_test() {
     backend,
     1060,
   )
+  |> should.be_ok
   |> should.be_false
 }
 
-pub fn local_admin_bypass_requires_explicit_opt_in_test() {
-  let backend = memory_store.new()
+pub fn unavailable_session_storage_is_not_invalid_credentials_test() -> Nil {
+  let backend = memory_store.from_name(memory_store.new_name())
+  let user = admin_auth.new_admin_user("unavailable", "user", "User", "", 0)
+  let session = admin_auth.new_admin_session(user.id, 0, 60)
+  store.put_admin_user(backend, user) |> should.equal(Error(Nil))
+  store.put_admin_session(backend, session) |> should.equal(Error(Nil))
+  floodgate.admin_credentials_authorized(
+    Error(Nil),
+    Ok("unavailable-session"),
+    "",
+    backend,
+    0,
+  )
+  |> should.equal(Error(Nil))
+}
+
+pub fn local_admin_bypass_requires_explicit_opt_in_test() -> Nil {
+  let backend = {
+    memory_store.new() |> should.be_ok
+  }
 
   floodgate.admin_access_authorized(
     True,
@@ -159,6 +191,7 @@ pub fn local_admin_bypass_requires_explicit_opt_in_test() {
     backend,
     0,
   )
+  |> should.be_ok
   |> should.be_true
 
   floodgate.admin_access_authorized(
@@ -169,5 +202,6 @@ pub fn local_admin_bypass_requires_explicit_opt_in_test() {
     backend,
     0,
   )
+  |> should.be_ok
   |> should.be_false
 }

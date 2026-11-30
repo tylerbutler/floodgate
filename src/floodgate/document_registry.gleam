@@ -24,7 +24,7 @@
 ////
 //// Generic in the stored value so a document actor can delete its own row
 //// without this module having to name its message type — that would be a cycle
-//// — and so `floodgate/doc_store` can reuse the same table for `topic → open
+//// — and so `floodgate/document_store` can reuse the same table for `topic → open
 //// shelf table`, which has the identical shape: resolved in the calling
 //// process, written only by one supervised owner, and gone when that owner
 //// dies.
@@ -51,7 +51,7 @@ pub fn from_name(name: process.Name(owner_msg)) -> Registry(value) {
 ///
 /// An owner that died took the table with it, so the recreated table is empty —
 /// which is what makes stored values safe to cache here even when they are only
-/// valid for the owner's lifetime, as `doc_store`'s ETS table handles are.
+/// valid for the owner's lifetime, as `document_store`'s ETS table handles are.
 pub fn open(registry: Registry(value)) -> Nil {
   new(registry.table)
 }
@@ -63,7 +63,7 @@ pub fn insert(registry: Registry(value), topic: String, value: value) -> Nil {
 /// Resolve a document's stored value. A miss means "nothing registered", not
 /// "no document" — the document may be entirely cold, in which case callers
 /// that only read answer from storage instead of starting an actor, and
-/// `doc_store` opens the file.
+/// `document_store` opens the file.
 pub fn lookup(registry: Registry(value), topic: String) -> Result(value, Nil) {
   do_lookup(registry.table, topic)
 }

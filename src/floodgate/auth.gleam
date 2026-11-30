@@ -15,6 +15,7 @@ import signet/jwt
 import signet/types.{type TokenClaims, TokenClaims, User}
 
 pub type AuthError {
+  StorageUnavailable
   /// No `Authorization` header at all, as distinct from a malformed one —
   /// levee reports these differently, so floodgate has to as well.
   MissingAuthorization
@@ -34,11 +35,11 @@ pub fn verify(
   token: String,
   secret: String,
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
   use claims <- result.try(verify_signature(token, secret))
-  case jwt.validate_connection_claims(claims, tenant, doc, now) {
+  case jwt.validate_connection_claims(claims, tenant, document_id, now) {
     Ok(_) -> Ok(claims)
     Error(e) -> Error(BadClaims(e))
   }
@@ -52,10 +53,12 @@ pub fn verify_any(
   token: String,
   secrets: List(String),
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
-  try_secrets(secrets, fn(secret) { verify(token, secret, tenant, doc, now) })
+  try_secrets(secrets, fn(secret) {
+    verify(token, secret, tenant, document_id, now)
+  })
 }
 
 /// Verify a REST write token from either Routerlicious's `Basic` scheme or the
@@ -64,13 +67,13 @@ pub fn verify_write_authorization(
   authorization: String,
   secret: String,
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
   use token <- result.try(extract_token(authorization))
   use claims <- result.try(verify_signature(token, secret))
   use _ <- result.try(
-    jwt.validate_write_access(claims, tenant, doc, now)
+    jwt.validate_write_access(claims, tenant, document_id, now)
     |> result.map_error(BadClaims),
   )
   Ok(claims)
@@ -81,11 +84,11 @@ pub fn verify_write_authorization_any(
   authorization: String,
   secrets: List(String),
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
   try_secrets(secrets, fn(secret) {
-    verify_write_authorization(authorization, secret, tenant, doc, now)
+    verify_write_authorization(authorization, secret, tenant, document_id, now)
   })
 }
 
@@ -95,13 +98,13 @@ pub fn verify_read_authorization(
   authorization: String,
   secret: String,
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
   use token <- result.try(extract_token(authorization))
   use claims <- result.try(verify_signature(token, secret))
   use _ <- result.try(
-    jwt.validate_read_access(claims, tenant, doc, now)
+    jwt.validate_read_access(claims, tenant, document_id, now)
     |> result.map_error(BadClaims),
   )
   Ok(claims)
@@ -112,11 +115,11 @@ pub fn verify_read_authorization_any(
   authorization: String,
   secrets: List(String),
   tenant: String,
-  doc: String,
+  document_id: String,
   now: Int,
 ) -> Result(TokenClaims, AuthError) {
   try_secrets(secrets, fn(secret) {
-    verify_read_authorization(authorization, secret, tenant, doc, now)
+    verify_read_authorization(authorization, secret, tenant, document_id, now)
   })
 }
 
@@ -340,18 +343,18 @@ fn verify_signature(
 ) -> Result(TokenClaims, AuthError) {
   case secret, string.split(token, ".") {
     "", _ -> Error(BadSignature)
-    _, [h, p, sig] -> {
-      use _ <- result.try(verify_header(h))
-      let signed = bit_array.from_string(h <> "." <> p)
+    _, [header, payload, signature] -> {
+      use _ <- result.try(verify_header(header))
+      let signed = bit_array.from_string(header <> "." <> payload)
       let expected =
         crypto.hmac(signed, crypto.Sha256, bit_array.from_string(secret))
-      case bit_array.base64_url_decode(sig) {
+      case bit_array.base64_url_decode(signature) {
         Ok(actual) ->
           case secure_compare(actual, expected) {
-            True -> parse_claims(p)
+            True -> parse_claims(payload)
             False -> Error(BadSignature)
           }
-        _ -> Error(BadSignature)
+        Error(_) -> Error(BadSignature)
       }
     }
     _, _ -> Error(BadFormat)
@@ -377,9 +380,9 @@ fn verify_header(header: String) -> Result(Nil, AuthError) {
 
 fn parse_claims(payload: String) -> Result(TokenClaims, AuthError) {
   let decoder = {
-    use doc <- decode.field("documentId", decode.string)
+    use document_id <- decode.field("documentId", decode.string)
     use tenant <- decode.field("tenantId", decode.string)
-    use exp <- decode.field("exp", decode.int)
+    use expiration <- decode.field("exp", decode.int)
     use scopes <- decode.field("scopes", decode.list(decode.string))
     use user <- decode.field("user", {
       use id <- decode.field("id", decode.string)
@@ -394,12 +397,12 @@ fn parse_claims(payload: String) -> Result(TokenClaims, AuthError) {
       decode.optional(decode.string),
     )
     decode.success(TokenClaims(
-      doc,
+      document_id,
       types.scopes_from_strings(scopes),
       tenant,
       user,
       issued_at,
-      exp,
+      expiration,
       version,
       jti,
     ))
@@ -415,7 +418,7 @@ fn parse_claims(payload: String) -> Result(TokenClaims, AuthError) {
   )
   case claims.version == "1.0", claims.user.id != "" {
     True, True -> Ok(claims)
-    _, _ -> Error(BadFormat)
+    False, _ | True, False -> Error(BadFormat)
   }
 }
 

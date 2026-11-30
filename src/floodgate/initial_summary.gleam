@@ -13,18 +13,23 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 
+pub type PersistError {
+  InvalidSummary
+  StorageUnavailable
+}
+
 type SummaryValue {
   SummaryTree(entries: List(SummaryEntry))
   SummaryBlob(content: String, encoding: String)
 }
 
 type SummaryEntry {
-  SummaryEntry(
-    path: String,
-    kind: String,
-    value: Option(SummaryValue),
-    id: Option(String),
-  )
+  SummaryEntry(path: String, kind: String, source: EntrySource)
+}
+
+type EntrySource {
+  Inline(SummaryValue)
+  Reference(String)
 }
 
 type CreatePayload {
@@ -52,16 +57,17 @@ pub fn persist(
   topic: String,
   body: String,
   timestamp: Int,
-) -> Result(Option(#(String, Int)), Nil) {
+) -> Result(Option(#(String, Int)), PersistError) {
   case string.trim(body) {
     "" -> Ok(None)
     _ -> {
       use payload <- result.try(
-        json.parse(body, create_payload_decoder()) |> result.replace_error(Nil),
+        json.parse(body, create_payload_decoder())
+        |> result.replace_error(InvalidSummary),
       )
       case payload.summary {
         None -> Ok(None)
-        Some(SummaryBlob(_, _)) -> Error(Nil)
+        Some(SummaryBlob(_, _)) -> Error(InvalidSummary)
         Some(SummaryTree(entries)) -> {
           use tree_sha <- result.try(persist_root_tree(
             storage,
@@ -84,7 +90,7 @@ pub fn persist(
               #("committer", author),
             ])
             |> json.to_string
-          use commit_sha <- result.try(git.create(
+          use commit_sha <- result.try(create_object(
             storage,
             topic,
             "commits",
@@ -113,18 +119,18 @@ fn persist_root_tree(
   topic: String,
   entries: List(SummaryEntry),
   payload: CreatePayload,
-) -> Result(String, Nil) {
+) -> Result(String, PersistError) {
   case find_entry(entries, ".app") {
-    Some(SummaryTree(app_entries)) -> {
+    Ok(SummaryTree(app_entries)) -> {
       use app_tree_entries <- result.try(
         list.try_map(app_entries, persist_entry(storage, topic, _)),
       )
       use protocol_entries <- result.try(case find_entry(entries, ".protocol") {
-        Some(SummaryTree(_) as protocol) -> {
+        Ok(SummaryTree(_) as protocol) -> {
           use sha <- result.try(persist_value(storage, topic, protocol))
           Ok([subtree_entry(".protocol", sha)])
         }
-        _ -> Ok([])
+        Ok(SummaryBlob(_, _)) | Error(Nil) -> Ok([])
       })
       persist_tree_entries(
         storage,
@@ -132,7 +138,7 @@ fn persist_root_tree(
         list.append(app_tree_entries, protocol_entries),
       )
     }
-    _ -> {
+    Ok(SummaryBlob(_, _)) | Error(Nil) -> {
       use app_tree_sha <- result.try(persist_tree(storage, topic, entries))
       use protocol_tree_sha <- result.try(persist_protocol(
         storage,
@@ -151,10 +157,11 @@ fn persist_root_tree(
 fn find_entry(
   entries: List(SummaryEntry),
   path: String,
-) -> Option(SummaryValue) {
-  case list.find(entries, fn(entry) { entry.path == path }) {
-    Ok(entry) -> entry.value
-    Error(_) -> None
+) -> Result(SummaryValue, Nil) {
+  use entry <- result.try(list.find(entries, fn(entry) { entry.path == path }))
+  case entry.source {
+    Inline(value) -> Ok(value)
+    Reference(_) -> Error(Nil)
   }
 }
 
@@ -162,7 +169,7 @@ fn persist_tree(
   storage: store.Backend,
   topic: String,
   entries: List(SummaryEntry),
-) -> Result(String, Nil) {
+) -> Result(String, PersistError) {
   use stored_entries <- result.try(
     list.try_map(entries, persist_entry(storage, topic, _)),
   )
@@ -174,7 +181,7 @@ fn persist_protocol(
   topic: String,
   sequence_number: Int,
   values: Dynamic,
-) -> Result(String, Nil) {
+) -> Result(String, PersistError) {
   let attributes =
     json.object([
       #("minimumSequenceNumber", json.int(sequence_number)),
@@ -213,10 +220,10 @@ fn persist_tree_entries(
   storage: store.Backend,
   topic: String,
   stored_entries: List(json.Json),
-) -> Result(String, Nil) {
+) -> Result(String, PersistError) {
   json.object([#("tree", json.preprocessed_array(stored_entries))])
   |> json.to_string
-  |> git.create(storage, topic, "trees", _)
+  |> create_object(storage, topic, "trees", _)
 }
 
 fn blob_tree_entry(path: String, sha: String) -> json.Json {
@@ -245,16 +252,25 @@ fn persist_entry(
   storage: store.Backend,
   topic: String,
   entry: SummaryEntry,
-) -> Result(json.Json, Nil) {
-  use sha <- result.try(case entry.value, entry.id {
-    Some(value), None -> persist_value(storage, topic, value)
-    None, Some(id) -> {
-      use _ <- result.try(git.fetch(storage, topic, id))
+) -> Result(json.Json, PersistError) {
+  use sha <- result.try(case entry.source {
+    Inline(value) -> persist_value(storage, topic, value)
+    Reference(id) -> {
+      use _ <- result.try(
+        git.fetch(storage, topic, id)
+        |> result.map_error(fn(error) {
+          case error {
+            store.NotFound -> InvalidSummary
+            store.Unavailable -> StorageUnavailable
+          }
+        }),
+      )
       Ok(id)
     }
-    _, _ -> Error(Nil)
   })
-  use mode <- result.try(mode(entry.kind))
+  use mode <- result.try(
+    mode(entry.kind) |> result.replace_error(InvalidSummary),
+  )
   Ok(
     json.object([
       #("path", json.string(entry.path)),
@@ -269,7 +285,7 @@ fn persist_value(
   storage: store.Backend,
   topic: String,
   value: SummaryValue,
-) -> Result(String, Nil) {
+) -> Result(String, PersistError) {
   case value {
     SummaryTree(entries) -> persist_tree(storage, topic, entries)
     SummaryBlob(content, encoding) ->
@@ -278,7 +294,7 @@ fn persist_value(
         #("encoding", json.string(encoding)),
       ])
       |> json.to_string
-      |> git.create(storage, topic, "blobs", _)
+      |> create_object(storage, topic, "blobs", _)
   }
 }
 
@@ -377,7 +393,7 @@ fn fluid_tree_entries(
       SummaryTree(_) -> "tree"
       SummaryBlob(_, _) -> "blob"
     }
-    SummaryEntry(path, kind, Some(value), None)
+    SummaryEntry(path, kind, Inline(value))
   })
 }
 
@@ -397,5 +413,30 @@ fn summary_entry_decoder() -> decode.Decoder(SummaryEntry) {
     decode.optional(summary_value_decoder()),
   )
   use id <- decode.optional_field("id", None, decode.optional(decode.string))
-  decode.success(SummaryEntry(path, kind, value, id))
+  case value, id {
+    Some(value), None -> decode.success(SummaryEntry(path, kind, Inline(value)))
+    None, Some(id) -> decode.success(SummaryEntry(path, kind, Reference(id)))
+    Some(_), Some(_) | None, None ->
+      decode.failure(
+        SummaryEntry(path, kind, Inline(SummaryTree([]))),
+        "exactly one of value or id",
+      )
+  }
+}
+
+/// Validate object input separately from the durable write so malformed input
+/// cannot be confused with unavailable storage.
+fn create_object(
+  storage: store.Backend,
+  topic: String,
+  kind: String,
+  body: String,
+) -> Result(String, PersistError) {
+  git.create(storage, topic, kind, body)
+  |> result.map_error(fn(error) {
+    case error {
+      git.InvalidObject -> InvalidSummary
+      git.ObjectStorageUnavailable -> StorageUnavailable
+    }
+  })
 }

@@ -18,20 +18,20 @@ import gleam/erlang/process.{type Subject}
 import gleam/otp/actor
 import gleam/otp/supervision
 
-pub type Msg {
+pub type Message {
   Store(state: String, code_verifier: String, now: Int, ttl_seconds: Int)
   Validate(state: String, now: Int, reply: Subject(Result(String, Nil)))
 }
 
 /// Allocate a fresh name for an oauth-state actor.
-pub fn new_name() -> process.Name(Msg) {
+pub fn new_name() -> process.Name(Message) {
   process.new_name("floodgate_oauth_state")
 }
 
 /// Start the actor under `name`.
 pub fn start_named(
-  name: process.Name(Msg),
-) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
+  name: process.Name(Message),
+) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   actor.new(logic.new())
   |> actor.on_message(handle)
   |> actor.named(name)
@@ -40,14 +40,14 @@ pub fn start_named(
 
 /// Supervisable child specification for the actor.
 pub fn child_spec(
-  name: process.Name(Msg),
-) -> supervision.ChildSpecification(Subject(Msg)) {
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(Subject(Message)) {
   supervision.worker(fn() { start_named(name) })
 }
 
 /// Record a new in-flight login attempt (fire-and-forget).
 pub fn store(
-  subject: Subject(Msg),
+  subject: Subject(Message),
   state: String,
   code_verifier: String,
   now: Int,
@@ -59,7 +59,7 @@ pub fn store(
 /// Validate and consume a CSRF state token. See `oauth_state_logic.take` for
 /// the single-use/expiry contract this enforces.
 pub fn validate_and_consume(
-  subject: Subject(Msg),
+  subject: Subject(Message),
   state: String,
   now: Int,
 ) -> Result(String, Nil) {
@@ -68,8 +68,8 @@ pub fn validate_and_consume(
 
 fn handle(
   table: logic.StateTable,
-  msg: Msg,
-) -> actor.Next(logic.StateTable, Msg) {
+  msg: Message,
+) -> actor.Next(logic.StateTable, Message) {
   case msg {
     Store(state:, code_verifier:, now:, ttl_seconds:) ->
       actor.continue(logic.put(table, state, code_verifier, now, ttl_seconds))

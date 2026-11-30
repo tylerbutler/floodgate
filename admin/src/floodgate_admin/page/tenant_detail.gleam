@@ -1,13 +1,13 @@
 //// Floodgate tenant detail with dual secret display and per-slot rotation.
 
-import floodgate_admin/api
+import floodgate_admin/api.{type SecretSlot, Primary, Standby}
 import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/string
-import lustre/attribute.{class, disabled, type_}
+import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
-import lustre/element/html.{a, button, code, div, h1, h2, li, ol, p, span, text}
+import lustre/element/html
 import lustre/event
 
 @external(javascript, "../../floodgate_admin_ffi.mjs", "copy_to_clipboard")
@@ -57,7 +57,7 @@ pub type Model {
     secret1_state: SecretSlotState,
     secret2_state: SecretSlotState,
     delete_state: DeleteState,
-    pending_regenerate: Option(Int),
+    pending_regenerate: Option(SecretSlot),
     pending_delete: Bool,
     document_count: Option(Int),
     copy_state: CopyState,
@@ -123,24 +123,26 @@ pub fn set_error(model: Model, error: String) -> Model {
   Model(..model, state: Error(error))
 }
 
-pub fn get_pending_regenerate(model: Model) -> Option(Int) {
+pub fn get_pending_regenerate(model: Model) -> Option(SecretSlot) {
   model.pending_regenerate
 }
 
-pub fn start_regenerate_loading(model: Model, slot: Int) -> Model {
+pub fn start_regenerate_loading(model: Model, slot: SecretSlot) -> Model {
   case slot {
-    1 -> Model(..model, secret1_state: SlotSubmitting, pending_regenerate: None)
-    _ -> Model(..model, secret2_state: SlotSubmitting, pending_regenerate: None)
+    Primary ->
+      Model(..model, secret1_state: SlotSubmitting, pending_regenerate: None)
+    Standby ->
+      Model(..model, secret2_state: SlotSubmitting, pending_regenerate: None)
   }
 }
 
 pub fn set_regenerate_success(
   model: Model,
-  slot: Int,
+  slot: SecretSlot,
   new_secret: String,
 ) -> Model {
   case slot {
-    1 ->
+    Primary ->
       Model(
         ..model,
         secret1_state: SlotSuccess(
@@ -149,7 +151,7 @@ pub fn set_regenerate_success(
         secret1_value: new_secret,
         secret1_visible: True,
       )
-    _ ->
+    Standby ->
       Model(
         ..model,
         secret2_state: SlotSuccess(
@@ -161,10 +163,14 @@ pub fn set_regenerate_success(
   }
 }
 
-pub fn set_regenerate_error(model: Model, slot: Int, error: String) -> Model {
+pub fn set_regenerate_error(
+  model: Model,
+  slot: SecretSlot,
+  error: String,
+) -> Model {
   case slot {
-    1 -> Model(..model, secret1_state: SlotError(error))
-    _ -> Model(..model, secret2_state: SlotError(error))
+    Primary -> Model(..model, secret1_state: SlotError(error))
+    Standby -> Model(..model, secret2_state: SlotError(error))
   }
 }
 
@@ -188,19 +194,19 @@ pub fn set_document_count(model: Model, count: Int) -> Model {
 // Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub type Msg {
+pub type Message {
   ToggleSecret1Visible
   ToggleSecret2Visible
-  RequestRegenerate(Int)
-  UpdateRegenerateConfirmation(Int, String)
-  ConfirmRegenerate(Int)
-  CancelRegenerate(Int)
+  RequestRegenerate(SecretSlot)
+  UpdateRegenerateConfirmation(SecretSlot, String)
+  ConfirmRegenerate(SecretSlot)
+  CancelRegenerate(SecretSlot)
   ShowDeleteConfirm
   HideDeleteConfirm
   UpdateDeleteConfirmation(String)
   ConfirmDelete
   CopyTenantId
-  CopySecret(Int)
+  CopySecret(SecretSlot)
   CopyFinished(String, Bool)
 }
 
@@ -208,8 +214,8 @@ pub type Msg {
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
-  case msg {
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+  case message {
     ToggleSecret1Visible -> #(
       Model(..model, secret1_visible: !model.secret1_visible),
       effect.none(),
@@ -222,18 +228,24 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     RequestRegenerate(slot) -> {
       case slot {
-        1 -> #(Model(..model, secret1_state: SlotConfirming("")), effect.none())
-        _ -> #(Model(..model, secret2_state: SlotConfirming("")), effect.none())
+        Primary -> #(
+          Model(..model, secret1_state: SlotConfirming("")),
+          effect.none(),
+        )
+        Standby -> #(
+          Model(..model, secret2_state: SlotConfirming("")),
+          effect.none(),
+        )
       }
     }
 
     UpdateRegenerateConfirmation(slot, input) -> {
       case slot {
-        1 -> #(
+        Primary -> #(
           Model(..model, secret1_state: SlotConfirming(input)),
           effect.none(),
         )
-        _ -> #(
+        Standby -> #(
           Model(..model, secret2_state: SlotConfirming(input)),
           effect.none(),
         )
@@ -242,22 +254,26 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     ConfirmRegenerate(slot) -> {
       let slot_state = case slot {
-        1 -> model.secret1_state
-        _ -> model.secret2_state
+        Primary -> model.secret1_state
+        Standby -> model.secret2_state
       }
       case slot_state {
         SlotConfirming("REGENERATE") -> #(
           Model(..model, pending_regenerate: Some(slot)),
           effect.none(),
         )
-        _ -> #(model, effect.none())
+        SlotIdle
+        | SlotConfirming(_)
+        | SlotSubmitting
+        | SlotSuccess(_)
+        | SlotError(_) -> #(model, effect.none())
       }
     }
 
     CancelRegenerate(slot) -> {
       case slot {
-        1 -> #(Model(..model, secret1_state: SlotIdle), effect.none())
-        _ -> #(Model(..model, secret2_state: SlotIdle), effect.none())
+        Primary -> #(Model(..model, secret1_state: SlotIdle), effect.none())
+        Standby -> #(Model(..model, secret2_state: SlotIdle), effect.none())
       }
     }
 
@@ -281,7 +297,10 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         DeleteConfirming(input) if input == model.tenant_id -> {
           #(Model(..model, pending_delete: True), effect.none())
         }
-        _ -> #(model, effect.none())
+        DeleteHidden
+        | DeleteConfirming(_)
+        | DeleteSubmitting
+        | DeleteError(_) -> #(model, effect.none())
       }
     }
 
@@ -289,10 +308,10 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 
     CopySecret(slot) -> {
       let value = case slot {
-        1 -> model.secret1_value
-        _ -> model.secret2_value
+        Primary -> model.secret1_value
+        Standby -> model.secret2_value
       }
-      #(model, copy_effect(value, "Secret " <> int.to_string(slot)))
+      #(model, copy_effect(value, secret_slot_label(slot)))
     }
 
     CopyFinished(label, True) -> #(
@@ -312,7 +331,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
   }
 }
 
-fn copy_effect(value: String, label: String) -> Effect(Msg) {
+fn copy_effect(value: String, label: String) -> Effect(Message) {
   effect.from(fn(dispatch) {
     copy_to_clipboard(value, fn(success) {
       dispatch(CopyFinished(label, success))
@@ -325,97 +344,114 @@ fn copy_effect(value: String, label: String) -> Effect(Msg) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn view(model: Model) -> Element(Msg) {
-  div([class("page tenant-detail-page")], [
-    div([class("page-header")], [
-      a([class("back-link"), attribute.href("/admin/tenants")], [
-        text("Back to Tenants"),
+pub fn view(model: Model) -> Element(Message) {
+  html.div([attribute.class("page tenant-detail-page")], [
+    html.div([attribute.class("page-header")], [
+      html.a([attribute.class("back-link"), attribute.href("/admin/tenants")], [
+        html.text("Back to Tenants"),
       ]),
-      h1([class("page-title")], [text("Tenant: " <> model.tenant_name)]),
+      html.h1([attribute.class("page-title")], [
+        html.text("Tenant: " <> model.tenant_name),
+      ]),
     ]),
     view_content(model),
   ])
 }
 
-fn view_content(model: Model) -> Element(Msg) {
+fn view_content(model: Model) -> Element(Message) {
   case model.state {
     Loading ->
-      div([class("loading-state"), attribute.role("status")], [
-        p([], [text("Loading tenant...")]),
+      html.div([attribute.class("loading-state"), attribute.role("status")], [
+        html.p([], [html.text("Loading tenant...")]),
       ])
 
     NotFound ->
-      div([class("empty-state card")], [
-        p([], [text("Tenant not found.")]),
-        a([attribute.href("/admin/tenants")], [text("Back to Tenants")]),
-      ])
-
-    Error(message) ->
-      div([class("error-state")], [
-        div([class("alert alert-error"), attribute.role("alert")], [
-          span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-          span([class("alert-message")], [text(message)]),
+      html.div([attribute.class("empty-state card")], [
+        html.p([], [html.text("Tenant not found.")]),
+        html.a([attribute.href("/admin/tenants")], [
+          html.text("Back to Tenants"),
         ]),
       ])
 
+    Error(message) ->
+      html.div([attribute.class("error-state")], [
+        html.div(
+          [attribute.class("alert alert-error"), attribute.role("alert")],
+          [
+            html.span(
+              [attribute.class("alert-icon"), attribute.aria_hidden(True)],
+              [html.text("!")],
+            ),
+            html.span([attribute.class("alert-message")], [html.text(message)]),
+          ],
+        ),
+      ])
+
     Loaded ->
-      div([class("tenant-detail-content")], [
+      html.div([attribute.class("tenant-detail-content")], [
         view_copy_state(model.copy_state),
         view_info(model),
         view_connection_urls(model),
         view_rotation_help(),
-        view_secret_card(model, 1),
-        view_secret_card(model, 2),
+        view_secret_card(model, Primary),
+        view_secret_card(model, Standby),
         view_delete_section(model),
       ])
   }
 }
 
-fn view_copy_state(state: CopyState) -> Element(Msg) {
+fn view_copy_state(state: CopyState) -> Element(Message) {
   case state {
     CopyIdle -> element.none()
     CopySuccess(message) ->
-      div(
+      html.div(
         [
-          class("alert alert-success"),
+          attribute.class("alert alert-success"),
           attribute.role("status"),
           attribute.aria_live("polite"),
         ],
-        [span([class("alert-message")], [text(message)])],
+        [html.span([attribute.class("alert-message")], [html.text(message)])],
       )
     CopyError(message) ->
-      div([class("alert alert-error"), attribute.role("alert")], [
-        span([class("alert-message")], [text(message)]),
+      html.div([attribute.class("alert alert-error"), attribute.role("alert")], [
+        html.span([attribute.class("alert-message")], [html.text(message)]),
       ])
   }
 }
 
-fn view_info(model: Model) -> Element(Msg) {
-  div([class("card")], [
-    h2([], [text("Tenant Information")]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("ID")]),
-      div([class("detail-value-with-action")], [
-        code([class("detail-value")], [text(model.tenant_id)]),
-        button(
-          [class("btn btn-secondary btn-sm"), event.on_click(CopyTenantId)],
-          [text("Copy ID")],
+fn view_info(model: Model) -> Element(Message) {
+  html.div([attribute.class("card")], [
+    html.h2([], [html.text("Tenant Information")]),
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("ID")]),
+      html.div([attribute.class("detail-value-with-action")], [
+        html.code([attribute.class("detail-value")], [
+          html.text(model.tenant_id),
+        ]),
+        html.button(
+          [
+            attribute.class("btn btn-secondary btn-sm"),
+            event.on_click(CopyTenantId),
+          ],
+          [html.text("Copy ID")],
         ),
       ]),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("Name")]),
-      span([class("detail-value")], [text(model.tenant_name)]),
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("Name")]),
+      html.span([attribute.class("detail-value")], [
+        html.text(model.tenant_name),
+      ]),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("Documents")]),
-      a(
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("Documents")]),
+      html.a(
         [
-          class("btn btn-secondary btn-sm"),
+          attribute.class("btn btn-secondary btn-sm"),
           attribute.href("/admin/tenants/" <> model.tenant_id <> "/documents"),
         ],
         [
-          text(case model.document_count {
+          html.text(case model.document_count {
             Some(count) -> "View Documents (" <> int.to_string(count) <> ")"
             None -> "View Documents"
           }),
@@ -436,34 +472,34 @@ fn derive_socket_url(http_url: String) -> String {
   }
 }
 
-fn view_connection_urls(model: Model) -> Element(Msg) {
+fn view_connection_urls(model: Model) -> Element(Message) {
   let origin = api.get_origin()
   let socket_url = derive_socket_url(origin)
   let token_mint_url =
     origin <> "/api/tenants/" <> model.tenant_id <> "/token-mint"
 
-  div([class("card")], [
-    h2([], [text("Connection URLs")]),
-    p([class("form-help")], [
-      text("Use these URLs to connect client applications to this tenant."),
+  html.div([attribute.class("card")], [
+    html.h2([], [html.text("Connection URLs")]),
+    html.p([attribute.class("form-help")], [
+      html.text("Use these URLs to connect client applications to this tenant."),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("HTTP URL")]),
-      code([class("detail-value")], [text(origin)]),
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("HTTP URL")]),
+      html.code([attribute.class("detail-value")], [html.text(origin)]),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("WebSocket URL")]),
-      code([class("detail-value")], [text(socket_url)]),
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("WebSocket URL")]),
+      html.code([attribute.class("detail-value")], [html.text(socket_url)]),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("Token Mint")]),
-      code([class("detail-value")], [text(token_mint_url)]),
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("Token Mint")]),
+      html.code([attribute.class("detail-value")], [html.text(token_mint_url)]),
     ]),
-    div([class("detail-row")], [
-      span([class("detail-label")], [text("Client Config")]),
-      html.pre([class("code-block")], [
-        code([], [
-          text(
+    html.div([attribute.class("detail-row")], [
+      html.span([attribute.class("detail-label")], [html.text("Client Config")]),
+      html.pre([attribute.class("code-block")], [
+        html.code([], [
+          html.text(
             "import { FloodgateClient } from \"@tylerbu/floodgate-client\";\n\n"
             <> "const client = new FloodgateClient({\n"
             <> "  connection: {\n"
@@ -487,40 +523,42 @@ fn view_connection_urls(model: Model) -> Element(Msg) {
   ])
 }
 
-fn view_rotation_help() -> Element(Msg) {
-  div([class("card help-card")], [
-    h2([], [text("How secret rotation works")]),
-    p([], [
-      text(
+fn view_rotation_help() -> Element(Message) {
+  html.div([attribute.class("card help-card")], [
+    html.h2([], [html.text("How secret rotation works")]),
+    html.p([], [
+      html.text(
         "This tenant has two signing secrets. Both verify client tokens, but "
         <> "only the Primary (Secret 1) signs newly minted tokens. Rotating one "
         <> "slot replaces just that value and leaves the other working, so you "
         <> "can retire a secret without downtime.",
       ),
     ]),
-    p([class("help-subhead")], [text("Zero-downtime rotation")]),
-    ol([class("steps")], [
-      li([], [
-        text(
+    html.p([attribute.class("help-subhead")], [
+      html.text("Zero-downtime rotation"),
+    ]),
+    html.ol([attribute.class("steps")], [
+      html.li([], [
+        html.text(
           "Rotate the Standby (Secret 2) to generate the next secret. The "
           <> "Primary keeps verifying, so current tokens stay valid.",
         ),
       ]),
-      li([], [
-        text(
+      html.li([], [
+        html.text(
           "Update your clients or token service to sign with the new Standby "
           <> "value. Both secrets verify during the switch.",
         ),
       ]),
-      li([], [
-        text(
+      html.li([], [
+        html.text(
           "Once all traffic uses the new value, rotate the Primary (Secret 1) "
           <> "to retire the old secret.",
         ),
       ]),
     ]),
-    p([class("help-warning")], [
-      text(
+    html.p([attribute.class("help-warning")], [
+      html.text(
         "Rotating a secret immediately invalidates every token still signed "
         <> "with its old value. Don't rotate both slots at once.",
       ),
@@ -528,56 +566,77 @@ fn view_rotation_help() -> Element(Msg) {
   ])
 }
 
-fn view_secret_card(model: Model, slot: Int) -> Element(Msg) {
+fn secret_slot_label(slot: SecretSlot) -> String {
+  case slot {
+    Primary -> "Secret 1"
+    Standby -> "Secret 2"
+  }
+}
+
+fn view_secret_card(model: Model, slot: SecretSlot) -> Element(Message) {
   let #(slot_state, secret_value, is_visible) = case slot {
-    1 -> #(model.secret1_state, model.secret1_value, model.secret1_visible)
-    _ -> #(model.secret2_state, model.secret2_value, model.secret2_visible)
+    Primary -> #(
+      model.secret1_state,
+      model.secret1_value,
+      model.secret1_visible,
+    )
+    Standby -> #(
+      model.secret2_state,
+      model.secret2_value,
+      model.secret2_visible,
+    )
   }
 
-  let toggle_msg = case slot {
-    1 -> ToggleSecret1Visible
-    _ -> ToggleSecret2Visible
+  let toggle_message = case slot {
+    Primary -> ToggleSecret1Visible
+    Standby -> ToggleSecret2Visible
   }
 
   let #(slot_title, slot_purpose) = case slot {
-    1 -> #("Secret 1 · Primary", "Signs new tokens and verifies existing ones.")
-    _ -> #("Secret 2 · Standby", "Verifies existing tokens only.")
+    Primary -> #(
+      "Secret 1 · Primary",
+      "Signs new tokens and verifies existing ones.",
+    )
+    Standby -> #("Secret 2 · Standby", "Verifies existing tokens only.")
   }
 
-  div([class("card")], [
-    h2([], [text(slot_title)]),
-    p([class("form-help")], [text(slot_purpose)]),
+  html.div([attribute.class("card")], [
+    html.h2([], [html.text(slot_title)]),
+    html.p([attribute.class("form-help")], [html.text(slot_purpose)]),
     view_slot_status(slot_state),
     case string.is_empty(secret_value) {
       True ->
-        p([class("form-help")], [
-          text(
+        html.p([attribute.class("form-help")], [
+          html.text(
             "No secret is stored in this slot yet. Rotate it to generate one.",
           ),
         ])
       False ->
-        div([class("secret-display")], [
-          code([class("secret-value")], [
-            text(case is_visible {
+        html.div([attribute.class("secret-display")], [
+          html.code([attribute.class("secret-value")], [
+            html.text(case is_visible {
               True -> secret_value
               False -> "••••••••••••••••••••••••••••••••"
             }),
           ]),
-          button(
-            [class("btn btn-secondary btn-sm"), event.on_click(toggle_msg)],
+          html.button(
             [
-              text(case is_visible {
+              attribute.class("btn btn-secondary btn-sm"),
+              event.on_click(toggle_message),
+            ],
+            [
+              html.text(case is_visible {
                 True -> "Hide"
                 False -> "Show"
               }),
             ],
           ),
-          button(
+          html.button(
             [
-              class("btn btn-secondary btn-sm"),
+              attribute.class("btn btn-secondary btn-sm"),
               event.on_click(CopySecret(slot)),
             ],
-            [text("Copy")],
+            [html.text("Copy")],
           ),
         ])
     },
@@ -585,53 +644,62 @@ fn view_secret_card(model: Model, slot: Int) -> Element(Msg) {
   ])
 }
 
-fn view_slot_status(state: SecretSlotState) -> Element(Msg) {
+fn view_slot_status(state: SecretSlotState) -> Element(Message) {
   case state {
     SlotSuccess(message) ->
-      div(
+      html.div(
         [
-          class("alert alert-success"),
+          attribute.class("alert alert-success"),
           attribute.role("status"),
           attribute.aria_live("polite"),
         ],
         [
-          span([class("alert-message")], [text(message)]),
+          html.span([attribute.class("alert-message")], [html.text(message)]),
         ],
       )
     SlotError(message) ->
-      div(
+      html.div(
         [
-          class("alert alert-error"),
+          attribute.class("alert alert-error"),
           attribute.role("alert"),
           attribute.aria_live("assertive"),
         ],
         [
-          span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-          span([class("alert-message")], [text(message)]),
+          html.span(
+            [attribute.class("alert-icon"), attribute.aria_hidden(True)],
+            [html.text("!")],
+          ),
+          html.span([attribute.class("alert-message")], [html.text(message)]),
         ],
       )
-    _ -> element.none()
+    SlotIdle | SlotConfirming(_) | SlotSubmitting -> element.none()
   }
 }
 
-fn view_regenerate_section(slot: Int, state: SecretSlotState) -> Element(Msg) {
+fn view_regenerate_section(
+  slot: SecretSlot,
+  state: SecretSlotState,
+) -> Element(Message) {
+  let confirmation_id = case slot {
+    Primary -> "regenerate-confirm-1"
+    Standby -> "regenerate-confirm-2"
+  }
   case state {
     SlotConfirming(confirmation) -> {
       let matches = confirmation == "REGENERATE"
-      div([class("regenerate-confirm")], [
-        p([class("delete-warning")], [
-          text(
+      html.div([attribute.class("regenerate-confirm")], [
+        html.p([attribute.class("delete-warning")], [
+          html.text(
             "Rotating this secret immediately invalidates every token signed with it.",
           ),
         ]),
-        div([class("form-group")], [
-          html.label(
-            [attribute.for("regenerate-confirm-" <> int.to_string(slot))],
-            [text("Type REGENERATE to continue")],
-          ),
+        html.div([attribute.class("form-group")], [
+          html.label([attribute.for(confirmation_id)], [
+            html.text("Type REGENERATE to continue"),
+          ]),
           html.input([
-            type_("text"),
-            attribute.id("regenerate-confirm-" <> int.to_string(slot)),
+            attribute.type_("text"),
+            attribute.id(confirmation_id),
             attribute.value(confirmation),
             attribute.autocomplete("off"),
             event.on_input(fn(input) {
@@ -639,104 +707,130 @@ fn view_regenerate_section(slot: Int, state: SecretSlotState) -> Element(Msg) {
             }),
           ]),
         ]),
-        div([class("delete-actions")], [
-          button(
+        html.div([attribute.class("delete-actions")], [
+          html.button(
             [
-              class("btn btn-danger"),
-              disabled(!matches),
+              attribute.class("btn btn-danger"),
+              attribute.disabled(!matches),
               event.on_click(ConfirmRegenerate(slot)),
             ],
-            [text("Rotate Secret " <> int.to_string(slot))],
+            [html.text("Rotate " <> secret_slot_label(slot))],
           ),
-          button(
-            [class("btn btn-secondary"), event.on_click(CancelRegenerate(slot))],
-            [text("Cancel")],
+          html.button(
+            [
+              attribute.class("btn btn-secondary"),
+              event.on_click(CancelRegenerate(slot)),
+            ],
+            [html.text("Cancel")],
           ),
         ]),
       ])
     }
 
     SlotSubmitting ->
-      p([class("loading"), attribute.role("status")], [
-        text("Rotating secret..."),
+      html.p([attribute.class("loading"), attribute.role("status")], [
+        html.text("Rotating secret..."),
       ])
 
-    _ ->
-      button(
-        [class("btn btn-primary"), event.on_click(RequestRegenerate(slot))],
-        [text("Rotate Secret " <> int.to_string(slot))],
+    SlotIdle | SlotSuccess(_) | SlotError(_) ->
+      html.button(
+        [
+          attribute.class("btn btn-primary"),
+          event.on_click(RequestRegenerate(slot)),
+        ],
+        [html.text("Rotate " <> secret_slot_label(slot))],
       )
   }
 }
 
-fn view_delete_section(model: Model) -> Element(Msg) {
-  div([class("card danger-card")], [
-    h2([], [text("Danger Zone")]),
+fn view_delete_section(model: Model) -> Element(Message) {
+  html.div([attribute.class("card danger-card")], [
+    html.h2([], [html.text("Danger Zone")]),
     case model.delete_state {
       DeleteHidden ->
-        button([class("btn btn-danger"), event.on_click(ShowDeleteConfirm)], [
-          text("Delete Tenant"),
-        ])
+        html.button(
+          [attribute.class("btn btn-danger"), event.on_click(ShowDeleteConfirm)],
+          [
+            html.text("Delete Tenant"),
+          ],
+        )
 
       DeleteConfirming(confirmation) -> {
         let matches = confirmation == model.tenant_id
-        div([class("delete-confirm")], [
-          p([class("delete-warning")], [
-            text(
+        html.div([attribute.class("delete-confirm")], [
+          html.p([attribute.class("delete-warning")], [
+            html.text(
               "This removes the tenant registration and secrets. Stored documents are not deleted.",
             ),
           ]),
-          div([class("delete-id-row")], [
-            p([class("delete-tenant-id")], [text(model.tenant_id)]),
-            button(
-              [class("btn btn-secondary btn-sm"), event.on_click(CopyTenantId)],
-              [text("Copy ID")],
+          html.div([attribute.class("delete-id-row")], [
+            html.p([attribute.class("delete-tenant-id")], [
+              html.text(model.tenant_id),
+            ]),
+            html.button(
+              [
+                attribute.class("btn btn-secondary btn-sm"),
+                event.on_click(CopyTenantId),
+              ],
+              [html.text("Copy ID")],
             ),
           ]),
-          div([class("form-group")], [
+          html.div([attribute.class("form-group")], [
             html.label([attribute.for("delete-confirmation")], [
-              text("Type the tenant ID to confirm"),
+              html.text("Type the tenant ID to confirm"),
             ]),
             html.input([
-              type_("text"),
+              attribute.type_("text"),
               attribute.id("delete-confirmation"),
               attribute.placeholder("Type tenant ID to confirm"),
               attribute.value(confirmation),
               event.on_input(UpdateDeleteConfirmation),
-              class("delete-confirm-input"),
+              attribute.class("delete-confirm-input"),
             ]),
           ]),
-          div([class("delete-actions")], [
-            button(
+          html.div([attribute.class("delete-actions")], [
+            html.button(
               [
-                class("btn btn-danger"),
-                disabled(!matches),
+                attribute.class("btn btn-danger"),
+                attribute.disabled(!matches),
                 event.on_click(ConfirmDelete),
               ],
-              [text("Delete Tenant")],
+              [html.text("Delete Tenant")],
             ),
-            button(
-              [class("btn btn-secondary"), event.on_click(HideDeleteConfirm)],
-              [text("Cancel")],
+            html.button(
+              [
+                attribute.class("btn btn-secondary"),
+                event.on_click(HideDeleteConfirm),
+              ],
+              [html.text("Cancel")],
             ),
           ]),
         ])
       }
 
       DeleteSubmitting ->
-        p([class("loading"), attribute.role("status")], [
-          text("Deleting tenant..."),
+        html.p([attribute.class("loading"), attribute.role("status")], [
+          html.text("Deleting tenant..."),
         ])
 
       DeleteError(message) ->
-        div([], [
-          div([class("alert alert-error"), attribute.role("alert")], [
-            span([class("alert-icon"), attribute.aria_hidden(True)], [text("!")]),
-            span([class("alert-message")], [text(message)]),
-          ]),
-          button(
-            [class("btn btn-secondary"), event.on_click(HideDeleteConfirm)],
-            [text("Cancel")],
+        html.div([], [
+          html.div(
+            [attribute.class("alert alert-error"), attribute.role("alert")],
+            [
+              html.span(
+                [attribute.class("alert-icon"), attribute.aria_hidden(True)],
+                [html.text("!")],
+              ),
+              html.span([attribute.class("alert-message")], [html.text(message)]),
+            ],
+          ),
+          html.button(
+            [
+              attribute.class("btn btn-secondary"),
+              event.on_click(HideDeleteConfirm),
+            ],
+            [html.text("Cancel")],
           ),
         ])
     },

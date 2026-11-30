@@ -29,8 +29,8 @@ const secret = "phoenix-test-secret"
 
 const tenant = "fluid"
 
-fn token_for(doc: String, scopes: List(String)) -> String {
-  auth.mint_token(tenant, doc, scopes, "user-1", secret, now(), 3600)
+fn token_for(document_id: String, scopes: List(String)) -> String {
+  auth.mint_token(tenant, document_id, scopes, "user-1", secret, now(), 3600)
 }
 
 @external(erlang, "floodgate_ffi", "now_seconds")
@@ -41,7 +41,9 @@ fn start_socket(
   socket_id: String,
 ) -> #(beryl.Sockets, session.Session, process.Subject(String)) {
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
   let sent = process.new_subject()
   let assert Ok(owner) = transport.runtime_pid(channels)
   let assert Ok(Nil) =
@@ -70,21 +72,25 @@ fn route(channels: beryl.Sockets, socket_id: String, frame: String) -> Nil {
   Nil
 }
 
-fn phoenix_join(doc: String, token: String) -> String {
+fn phoenix_join(document_id: String, token: String) -> String {
   "[\"1\",\"1\",\"document:"
   <> tenant
   <> ":"
-  <> doc
+  <> document_id
   <> "\",\"phx_join\",{\"token\":\""
   <> token
   <> "\"}]"
 }
 
-fn phoenix_event(doc: String, event: String, payload: String) -> String {
+fn phoenix_event(
+  document_id: String,
+  event: String,
+  payload: String,
+) -> String {
   "[\"1\",null,\"document:"
   <> tenant
   <> ":"
-  <> doc
+  <> document_id
   <> "\",\""
   <> event
   <> "\","
@@ -92,11 +98,11 @@ fn phoenix_event(doc: String, event: String, payload: String) -> String {
   <> "]"
 }
 
-fn connect_payload(doc: String, token: String, mode: String) -> String {
+fn connect_payload(document_id: String, token: String, mode: String) -> String {
   "{\"tenantId\":\""
   <> tenant
   <> "\",\"id\":\""
-  <> doc
+  <> document_id
   <> "\",\"token\":\""
   <> token
   <> "\",\"mode\":\""
@@ -106,10 +112,14 @@ fn connect_payload(doc: String, token: String, mode: String) -> String {
 
 // A Phoenix join replies ok and does not connect: no connected response is
 // pushed until the client sends connect_document.
-pub fn phoenix_join_replies_ok_without_connecting_test() {
-  let doc = "phx-join"
-  let #(channels, _sess, sent) = start_socket("s-join")
-  route(channels, "s-join", phoenix_join(doc, token_for(doc, ["doc:read"])))
+pub fn phoenix_join_replies_ok_without_connecting_test() -> Nil {
+  let document_id = "phx-join"
+  let #(channels, _session, sent) = start_socket("s-join")
+  route(
+    channels,
+    "s-join",
+    phoenix_join(document_id, token_for(document_id, ["doc:read"])),
+  )
 
   let assert Ok(reply) = process.receive(sent, 1000)
   reply |> string.contains("phx_reply") |> should.be_true
@@ -119,18 +129,22 @@ pub fn phoenix_join_replies_ok_without_connecting_test() {
 
 // Phase two: connect_document produces a pushed connect_document_success
 // (not a phx_reply), which is what levee-driver listens for.
-pub fn connect_document_pushes_success_test() {
-  let doc = "phx-connect"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let #(channels, _sess, sent) = start_socket("s-connect")
+pub fn connect_document_pushes_success_test() -> Nil {
+  let document_id = "phx-connect"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let #(channels, _session, sent) = start_socket("s-connect")
 
-  route(channels, "s-connect", phoenix_join(doc, token))
+  route(channels, "s-connect", phoenix_join(document_id, token))
   let assert Ok(_join_reply) = process.receive(sent, 1000)
 
   route(
     channels,
     "s-connect",
-    phoenix_event(doc, "connect_document", connect_payload(doc, token, "write")),
+    phoenix_event(
+      document_id,
+      "connect_document",
+      connect_payload(document_id, token, "write"),
+    ),
   )
   let assert Ok(push) = process.receive(sent, 1000)
   push |> string.contains("connect_document_success") |> should.be_true
@@ -140,10 +154,10 @@ pub fn connect_document_pushes_success_test() {
 
 // A bad token is rejected at join time — floodgate is stricter than levee,
 // which only parses the topic at join.
-pub fn phoenix_join_rejects_bad_token_test() {
-  let doc = "phx-bad-token"
-  let #(channels, _sess, sent) = start_socket("s-bad")
-  route(channels, "s-bad", phoenix_join(doc, "not-a-token"))
+pub fn phoenix_join_rejects_bad_token_test() -> Nil {
+  let document_id = "phx-bad-token"
+  let #(channels, _session, sent) = start_socket("s-bad")
+  route(channels, "s-bad", phoenix_join(document_id, "not-a-token"))
 
   let assert Ok(reply) = process.receive(sent, 1000)
   reply |> string.contains("\"status\":\"error\"") |> should.be_true
@@ -151,14 +165,14 @@ pub fn phoenix_join_rejects_bad_token_test() {
 }
 
 // A topic outside the configured tenant never reaches the session.
-pub fn phoenix_join_rejects_foreign_tenant_test() {
-  let doc = "phx-foreign"
-  let #(channels, _sess, sent) = start_socket("s-foreign")
+pub fn phoenix_join_rejects_foreign_tenant_test() -> Nil {
+  let document_id = "phx-foreign"
+  let #(channels, _session, sent) = start_socket("s-foreign")
   route(
     channels,
     "s-foreign",
     "[\"1\",\"1\",\"document:other:"
-      <> doc
+      <> document_id
       <> "\",\"phx_join\",{\"token\":\"x\"}]",
   )
 
@@ -168,19 +182,19 @@ pub fn phoenix_join_rejects_foreign_tenant_test() {
 }
 
 // Events that need session membership are refused until connect runs.
-pub fn submit_op_before_connect_is_nacked_test() {
-  let doc = "phx-early-op"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let #(channels, _sess, sent) = start_socket("s-early")
+pub fn submit_op_before_connect_is_nacked_test() -> Nil {
+  let document_id = "phx-early-op"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let #(channels, _session, sent) = start_socket("s-early")
 
-  route(channels, "s-early", phoenix_join(doc, token))
+  route(channels, "s-early", phoenix_join(document_id, token))
   let assert Ok(_join_reply) = process.receive(sent, 1000)
 
   route(
     channels,
     "s-early",
     phoenix_event(
-      doc,
+      document_id,
       "submitOp",
       "{\"clientId\":\"s-early\",\"messageBatches\":[[]]}",
     ),
@@ -192,10 +206,10 @@ pub fn submit_op_before_connect_is_nacked_test() {
 
 // The Socket.IO path is unchanged: its join payload is the connect payload, so
 // the connected response comes back in the join reply itself.
-pub fn socketio_style_join_stays_single_phase_test() {
-  let doc = "sio-join"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let #(channels, _sess, sent) = start_socket("s-sio")
+pub fn socketio_style_join_stays_single_phase_test() -> Nil {
+  let document_id = "sio-join"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let #(channels, _session, sent) = start_socket("s-sio")
 
   route(
     channels,
@@ -203,9 +217,9 @@ pub fn socketio_style_join_stays_single_phase_test() {
     "[\"1\",\"1\",\"document:"
       <> tenant
       <> ":"
-      <> doc
+      <> document_id
       <> "\",\"phx_join\","
-      <> connect_payload(doc, token, "write")
+      <> connect_payload(document_id, token, "write")
       <> "]",
   )
 
@@ -216,17 +230,21 @@ pub fn socketio_style_join_stays_single_phase_test() {
 
 // levee-driver's signal shape reaches the topic; floodgate previously dropped
 // contentBatches entirely, which broke presence.
-pub fn content_batches_signals_are_broadcast_test() {
-  let doc = "phx-signal"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let #(channels, _sess, sent) = start_socket("s-signal")
+pub fn content_batches_signals_are_broadcast_test() -> Nil {
+  let document_id = "phx-signal"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let #(channels, _session, sent) = start_socket("s-signal")
 
-  route(channels, "s-signal", phoenix_join(doc, token))
+  route(channels, "s-signal", phoenix_join(document_id, token))
   let assert Ok(_join_reply) = process.receive(sent, 1000)
   route(
     channels,
     "s-signal",
-    phoenix_event(doc, "connect_document", connect_payload(doc, token, "write")),
+    phoenix_event(
+      document_id,
+      "connect_document",
+      connect_payload(document_id, token, "write"),
+    ),
   )
   let assert Ok(_connected) = process.receive(sent, 1000)
 
@@ -234,7 +252,7 @@ pub fn content_batches_signals_are_broadcast_test() {
     channels,
     "s-signal",
     phoenix_event(
-      doc,
+      document_id,
       "submitSignal",
       "{\"clientId\":\"s-signal\",\"contentBatches\":[[{\"content\":\"ping\"}]]}",
     ),
@@ -252,18 +270,20 @@ pub fn content_batches_signals_are_broadcast_test() {
 /// broadcast to the whole topic anyway, because it had no handle to push to a
 /// single socket with. This is the divergence from levee that ADR-008 recorded as
 /// deferred.
-pub fn targeted_signal_reaches_only_its_target_test() {
-  let doc = "phx-signal-target"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+pub fn targeted_signal_reaches_only_its_target_test() -> Nil {
+  let document_id = "phx-signal-target"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let sender = attach(channels, "s-tgt-sender")
   let target = attach(channels, "s-tgt-target")
   let bystander = attach(channels, "s-tgt-bystander")
-  connect(channels, doc, token, "s-tgt-sender")
-  connect(channels, doc, token, "s-tgt-target")
-  connect(channels, doc, token, "s-tgt-bystander")
+  connect(channels, document_id, token, "s-tgt-sender")
+  connect(channels, document_id, token, "s-tgt-target")
+  connect(channels, document_id, token, "s-tgt-bystander")
 
   // Joins fan out to peers; clear that traffic before observing the signal.
   drain(sender)
@@ -274,7 +294,7 @@ pub fn targeted_signal_reaches_only_its_target_test() {
     channels,
     "s-tgt-sender",
     phoenix_event(
-      doc,
+      document_id,
       "submitSignal",
       "{\"clientId\":\"s-tgt-sender\",\"contentBatches\":[[{\"content\":\"psst\","
         <> "\"targetClientId\":\"s-tgt-target\"}]]}",
@@ -295,18 +315,20 @@ pub fn targeted_signal_reaches_only_its_target_test() {
 
 /// An untargeted signal still goes to the whole topic, via the cheaper broadcast
 /// path rather than one message per recipient.
-pub fn untargeted_signal_still_reaches_every_peer_test() {
-  let doc = "phx-signal-broadcast"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+pub fn untargeted_signal_still_reaches_every_peer_test() -> Nil {
+  let document_id = "phx-signal-broadcast"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let sender = attach(channels, "s-bc-sender")
   let first = attach(channels, "s-bc-first")
   let second = attach(channels, "s-bc-second")
-  connect(channels, doc, token, "s-bc-sender")
-  connect(channels, doc, token, "s-bc-first")
-  connect(channels, doc, token, "s-bc-second")
+  connect(channels, document_id, token, "s-bc-sender")
+  connect(channels, document_id, token, "s-bc-first")
+  connect(channels, document_id, token, "s-bc-second")
   drain(sender)
   drain(first)
   drain(second)
@@ -315,7 +337,7 @@ pub fn untargeted_signal_still_reaches_every_peer_test() {
     channels,
     "s-bc-sender",
     phoenix_event(
-      doc,
+      document_id,
       "submitSignal",
       "{\"clientId\":\"s-bc-sender\",\"contentBatches\":[[{\"content\":\"hello\"}]]}",
     ),
@@ -327,28 +349,34 @@ pub fn untargeted_signal_still_reaches_every_peer_test() {
   to_second |> string.contains("hello") |> should.be_true
 }
 
-pub fn recovered_membership_is_broadcast_before_the_new_join_test() {
-  let doc = "phx-membership-recovery"
-  let topic = store.topic(tenant, doc)
-  let token = token_for(doc, ["doc:read", "doc:write"])
+pub fn recovered_membership_is_broadcast_before_the_new_join_test() -> Nil {
+  let document_id = "phx-membership-recovery"
+  let topic = store.topic(tenant, document_id)
+  let token = token_for(document_id, ["doc:read", "doc:write"])
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let old = attach(channels, "s-old")
   let fresh = attach(channels, "s-fresh")
-  connect(channels, doc, token, "s-old")
+  connect(channels, document_id, token, "s-old")
   drain(old)
   drain(fresh)
 
   let assert Ok(pid) = session.document_owner(document_session, topic)
   process.kill(pid)
 
-  route(channels, "s-fresh", phoenix_join(doc, token))
+  route(channels, "s-fresh", phoenix_join(document_id, token))
   let assert Ok(_join_reply) = process.receive(fresh, 1000)
   route(
     channels,
     "s-fresh",
-    phoenix_event(doc, "connect_document", connect_payload(doc, token, "write")),
+    phoenix_event(
+      document_id,
+      "connect_document",
+      connect_payload(document_id, token, "write"),
+    ),
   )
 
   let assert Ok(recovery) = process.receive(old, 1000)
@@ -395,15 +423,19 @@ fn attach(
 /// Both phases of a Phoenix connect.
 fn connect(
   channels: beryl.Sockets,
-  doc: String,
+  document_id: String,
   token: String,
   socket_id: String,
 ) -> Nil {
-  route(channels, socket_id, phoenix_join(doc, token))
+  route(channels, socket_id, phoenix_join(document_id, token))
   route(
     channels,
     socket_id,
-    phoenix_event(doc, "connect_document", connect_payload(doc, token, "write")),
+    phoenix_event(
+      document_id,
+      "connect_document",
+      connect_payload(document_id, token, "write"),
+    ),
   )
 }
 
@@ -418,27 +450,61 @@ fn drain(sent: process.Subject(String)) -> Nil {
 
 // noop advances the client's reference sequence number so the minimum
 // sequence number can move for an otherwise idle client.
-pub fn noop_advances_minimum_sequence_number_test() {
+pub fn noop_advances_minimum_sequence_number_test() -> Nil {
   let topic = "document:fluid:noop-msn"
-  let document_session = session.start_with_backend(memory_store.new())
-  let assert session.Connected(_, _, _, _, _, _, [], session.Writer(_, _)) =
+  let document_session = {
+    session.start_with_backend({ memory_store.new() |> should.be_ok })
+    |> should.be_ok
+  }
+  let assert session.Connected(_, _, _, _, _, _, [], session.Writer(_, _)) = {
     session.connect(document_session, topic, "c1", session.Write, "{}", "{}", 0)
+    |> should.be_ok
+  }
 
-  let assert session.MessageAssigned(_, msn_before, _) =
-    session.submit_message(document_session, topic, "c1", 1, 0, fn(sn, msn) {
-      "op-" <> int.to_string(sn) <> "-" <> int.to_string(msn)
-    })
+  let assert session.MessageAssigned(_, minimum_sequence_number_before, _) = {
+    session.submit_message(
+      document_session,
+      topic,
+      "c1",
+      1,
+      0,
+      fn(sequence_number, minimum_sequence_number) {
+        "op-"
+        <> int.to_string(sequence_number)
+        <> "-"
+        <> int.to_string(minimum_sequence_number)
+      },
+    )
+    |> should.be_ok
+  }
 
-  session.update_client_rsn(document_session, topic, "c1", 2)
+  session.update_client_reference_sequence_number(
+    document_session,
+    topic,
+    "c1",
+    2,
+  )
 
   // The follow-up op still references 0, so any advance in the minimum
   // sequence number can only have come from the noop.
-  let assert session.MessageAssigned(_, msn_after, _) =
-    session.submit_message(document_session, topic, "c1", 2, 0, fn(sn, msn) {
-      "op-" <> int.to_string(sn) <> "-" <> int.to_string(msn)
-    })
-  msn_before |> should.equal(0)
-  msn_after |> should.equal(2)
+  let assert session.MessageAssigned(_, minimum_sequence_number_after, _) = {
+    session.submit_message(
+      document_session,
+      topic,
+      "c1",
+      2,
+      0,
+      fn(sequence_number, minimum_sequence_number) {
+        "op-"
+        <> int.to_string(sequence_number)
+        <> "-"
+        <> int.to_string(minimum_sequence_number)
+      },
+    )
+    |> should.be_ok
+  }
+  minimum_sequence_number_before |> should.equal(0)
+  minimum_sequence_number_after |> should.equal(2)
 }
 
 /// `@fluidframework/container-loader`'s audience asserts that a client it
@@ -450,7 +516,7 @@ pub fn noop_advances_minimum_sequence_number_test() {
 /// built directly. Normalizing every client payload through the same
 /// round-trip is what makes the two agree, so that normalization has to be
 /// idempotent.
-pub fn client_payload_survives_roster_round_trip_test() {
+pub fn client_payload_survives_roster_round_trip_test() -> Nil {
   let client =
     document_channel.normalize_client_json(
       json.object([
@@ -487,7 +553,7 @@ pub fn client_payload_survives_roster_round_trip_test() {
 /// audience two different payloads for one client id and trips assert 0x4b2
 /// ("new client has different payload from existing one"). Fields the server
 /// does not model — `details.environment` above all — are exactly what differ.
-pub fn client_payload_echoes_the_clients_own_record_test() {
+pub fn client_payload_echoes_the_clients_own_record_test() -> Nil {
   let supplied =
     "{\"mode\":\"write\",\"details\":{\"capabilities\":{\"interactive\":true},"
     <> "\"environment\":\"loaderVersion:2.81.1\"},\"permission\":[],"
@@ -511,7 +577,7 @@ pub fn client_payload_echoes_the_clients_own_record_test() {
 
 /// A Phoenix `phx_join` carries only a token, so there is nothing to echo and
 /// the server-built record remains the fallback.
-pub fn supplied_client_json_absent_when_not_sent_test() {
+pub fn supplied_client_json_absent_when_not_sent_test() -> Nil {
   let assert Ok(payload) = json.parse("{\"mode\":\"write\"}", decode.dynamic)
   document_channel.supplied_client_json(payload) |> should.equal(None)
 }
@@ -539,14 +605,14 @@ fn event_frame(topic: String, event: String, payload: String) -> String {
 
 fn tenant_scoped_connect_payload(
   tenant_id: String,
-  doc: String,
+  document_id: String,
   token: String,
   mode: String,
 ) -> String {
   "{\"tenantId\":\""
   <> tenant_id
   <> "\",\"id\":\""
-  <> doc
+  <> document_id
   <> "\",\"token\":\""
   <> token
   <> "\",\"mode\":\""
@@ -554,16 +620,21 @@ fn tenant_scoped_connect_payload(
   <> "\",\"client\":{},\"versions\":[\"^0.4.0\"]}"
 }
 
-pub fn phoenix_join_accepts_dynamically_registered_tenant_test() {
-  let doc = "phx-dynamic-tenant"
+pub fn phoenix_join_accepts_dynamically_registered_tenant_test() -> Nil {
+  let document_id = "phx-dynamic-tenant"
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
-  let acme = store.create_tenant(session.storage(document_session), "Acme Co")
-  let topic = "document:" <> acme.id <> ":" <> doc
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
+  let acme = {
+    store.create_tenant(session.storage(document_session), "Acme Co")
+    |> should.be_ok
+  }
+  let topic = "document:" <> acme.id <> ":" <> document_id
   let token =
     auth.mint_token(
       acme.id,
-      doc,
+      document_id,
       ["doc:read", "doc:write"],
       "user-1",
       acme.secret1,
@@ -582,7 +653,7 @@ pub fn phoenix_join_accepts_dynamically_registered_tenant_test() {
     event_frame(
       topic,
       "connect_document",
-      tenant_scoped_connect_payload(acme.id, doc, token, "write"),
+      tenant_scoped_connect_payload(acme.id, document_id, token, "write"),
     ),
   )
   let assert Ok(push) = process.receive(sent, 1000)
@@ -593,17 +664,23 @@ pub fn phoenix_join_accepts_dynamically_registered_tenant_test() {
 /// rejected outright against a *different*, also-registered tenant, because
 /// verification is scoped to the secrets of the tenant named in the topic —
 /// never the token's own claimed tenant.
-pub fn phoenix_join_rejects_cross_tenant_token_test() {
-  let doc = "phx-cross-tenant"
+pub fn phoenix_join_rejects_cross_tenant_token_test() -> Nil {
+  let document_id = "phx-cross-tenant"
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
   let storage = session.storage(document_session)
-  let acme = store.create_tenant(storage, "Acme Co")
-  let widgets = store.create_tenant(storage, "Widgets Inc")
+  let acme = {
+    store.create_tenant(storage, "Acme Co") |> should.be_ok
+  }
+  let widgets = {
+    store.create_tenant(storage, "Widgets Inc") |> should.be_ok
+  }
   let token =
     auth.mint_token(
       acme.id,
-      doc,
+      document_id,
       ["doc:read", "doc:write"],
       "user-1",
       acme.secret1,
@@ -615,7 +692,7 @@ pub fn phoenix_join_rejects_cross_tenant_token_test() {
   route(
     channels,
     "s-xtenant",
-    join_frame("document:" <> widgets.id <> ":" <> doc, token),
+    join_frame("document:" <> widgets.id <> ":" <> document_id, token),
   )
 
   let assert Ok(reply) = process.receive(sent, 1000)
@@ -625,19 +702,23 @@ pub fn phoenix_join_rejects_cross_tenant_token_test() {
 
 /// Both secret slots verify; rotating one leaves the other's tokens valid and
 /// invalidates only tokens signed with the slot that changed.
-pub fn phoenix_join_honours_secret_rotation_test() {
-  let doc = "phx-rotation"
+pub fn phoenix_join_honours_secret_rotation_test() -> Nil {
+  let document_id = "phx-rotation"
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
   let storage = session.storage(document_session)
-  let rotating = store.create_tenant(storage, "Rotating Co")
-  let topic = "document:" <> rotating.id <> ":" <> doc
+  let rotating = {
+    store.create_tenant(storage, "Rotating Co") |> should.be_ok
+  }
+  let topic = "document:" <> rotating.id <> ":" <> document_id
   let old_secret1 = rotating.secret1
 
   let token_secret2 =
     auth.mint_token(
       rotating.id,
-      doc,
+      document_id,
       ["doc:read"],
       "user-1",
       rotating.secret2,
@@ -656,7 +737,7 @@ pub fn phoenix_join_honours_secret_rotation_test() {
   let stale_token =
     auth.mint_token(
       rotating.id,
-      doc,
+      document_id,
       ["doc:read"],
       "user-1",
       old_secret1,
@@ -679,18 +760,20 @@ pub fn phoenix_join_honours_secret_rotation_test() {
 /// well as the sequenced join op. Fluid 1.4.0 builds its audience from
 /// `initialSignals` plus join/leave signals only — never from the quorum — and
 /// always loads in write mode, so without this it never sees itself or a peer.
-pub fn write_mode_join_is_announced_as_a_signal_test() {
-  let doc = "phx-join-signal"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+pub fn write_mode_join_is_announced_as_a_signal_test() -> Nil {
+  let document_id = "phx-join-signal"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let first = attach(channels, "s-js-first")
-  connect(channels, doc, token, "s-js-first")
+  connect(channels, document_id, token, "s-js-first")
   drain(first)
 
   let second = attach(channels, "s-js-second")
-  connect(channels, doc, token, "s-js-second")
+  connect(channels, document_id, token, "s-js-second")
 
   // The joining socket cannot be broadcast to yet, so its own join arrives in
   // the connected response instead.
@@ -707,16 +790,18 @@ pub fn write_mode_join_is_announced_as_a_signal_test() {
 
 /// The mirror image: a write client's departure is announced as a leave signal,
 /// not only as the sequenced leave op.
-pub fn write_mode_leave_is_announced_as_a_signal_test() {
-  let doc = "phx-leave-signal"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+pub fn write_mode_leave_is_announced_as_a_signal_test() -> Nil {
+  let document_id = "phx-leave-signal"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let first = attach(channels, "s-ls-first")
-  connect(channels, doc, token, "s-ls-first")
+  connect(channels, document_id, token, "s-ls-first")
   let second = attach(channels, "s-ls-second")
-  connect(channels, doc, token, "s-ls-second")
+  connect(channels, document_id, token, "s-ls-second")
   drain(first)
   drain(second)
 
@@ -733,16 +818,18 @@ pub fn write_mode_leave_is_announced_as_a_signal_test() {
 /// entry rather than an `ISentSignalMessage`. Floodgate used to fail to decode
 /// the nested array and silently drop the signal, so not even the sender's own
 /// echo came back.
-pub fn legacy_signal_batches_reach_every_client_including_the_sender_test() {
-  let doc = "phx-signal-v1"
-  let token = token_for(doc, ["doc:read", "doc:write"])
-  let assert Ok(#(channels, _sess)) =
-    floodgate.start_with_backend(tenant, secret, memory_store.new())
+pub fn legacy_signal_batches_reach_every_client_including_the_sender_test() -> Nil {
+  let document_id = "phx-signal-v1"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let assert Ok(#(channels, _session)) =
+    floodgate.start_with_backend(tenant, secret, {
+      memory_store.new() |> should.be_ok
+    })
 
   let sender = attach(channels, "s-v1-sender")
   let peer = attach(channels, "s-v1-peer")
-  connect(channels, doc, token, "s-v1-sender")
-  connect(channels, doc, token, "s-v1-peer")
+  connect(channels, document_id, token, "s-v1-sender")
+  connect(channels, document_id, token, "s-v1-peer")
   drain(sender)
   drain(peer)
 
@@ -750,7 +837,7 @@ pub fn legacy_signal_batches_reach_every_client_including_the_sender_test() {
     channels,
     "s-v1-sender",
     phoenix_event(
-      doc,
+      document_id,
       "submitSignal",
       "{\"clientId\":\"s-v1-sender\",\"signals\":[[\"{\\\"type\\\":\\\"ping\\\"}\"]]}",
     ),
@@ -762,6 +849,7 @@ pub fn legacy_signal_batches_reach_every_client_including_the_sender_test() {
   to_peer |> string.contains("\"signal\"") |> should.be_true
   to_peer |> string.contains("s-v1-sender") |> should.be_true
   let assert Ok(_) = collect_until(sender, "\\\"type\\\":\\\"ping\\\"")
+  Nil
 }
 
 /// Read the frames a socket has queued until one contains `needle`.
@@ -780,12 +868,12 @@ fn collect_until(
 }
 
 /// A summary's `.protocol/attributes` must record the minimum sequence number
-/// as of the summary's *reference* sequence number, which is the MSN carried by
-/// the last op at or before it — not the document's MSN when the summarize op
+/// as of the summary's *reference* sequence number, which is the minimum sequence number carried by
+/// the last op at or before it — not the document's minimum sequence number when the summarize op
 /// was sequenced. Recording the later value hands a loading container a
-/// starting MSN ahead of the ops it then reads, and the client rejects the
+/// starting minimum sequence number ahead of the ops it then reads, and the client rejects the
 /// first of those with "Invalid MinimumSequenceNumber from service".
-pub fn protocol_attributes_use_the_msn_at_the_reference_sequence_number_test() {
+pub fn protocol_attributes_use_the_minimum_sequence_number_at_the_reference_sequence_number_test() -> Nil {
   let history = [
     #(1, "{\"sequenceNumber\":1,\"minimumSequenceNumber\":0,\"type\":\"join\"}"),
     #(2, "{\"sequenceNumber\":2,\"minimumSequenceNumber\":0,\"type\":\"join\"}"),
@@ -807,7 +895,7 @@ pub fn protocol_attributes_use_the_msn_at_the_reference_sequence_number_test() {
   |> should.equal(0)
 }
 
-pub fn summary_proposals_validate_published_head_and_tree_kind_test() {
+pub fn summary_proposals_validate_published_head_and_tree_kind_test() -> Nil {
   list.each([False, True], fn(serialized) {
     list.each(
       [
@@ -822,34 +910,37 @@ pub fn summary_proposals_validate_published_head_and_tree_kind_test() {
         "commit",
       ],
       fn(kind) {
-        let doc =
+        let document_id =
           "summary-"
           <> kind
           <> case serialized {
             True -> "-string"
             False -> "-object"
           }
-        let #(channels, document_session, sent) = start_socket(doc)
+        let #(channels, document_session, sent) = start_socket(document_id)
         let storage = session.storage(document_session)
-        let topic = store.topic(tenant, doc)
+        let topic = store.topic(tenant, document_id)
         let tree = case kind {
           "child_without_mode" ->
-            summary_fixture.tree_without_mode(storage, topic, doc)
-          _ -> summary_fixture.tree(storage, topic, doc)
+            summary_fixture.tree_without_mode(storage, topic, document_id)
+          _ -> summary_fixture.tree(storage, topic, document_id)
         }
         let parent = summary_fixture.commit(storage, topic, tree, [], "initial")
         let head = case kind {
           "first" -> ""
           _ -> {
-            session.initialize_summary(document_session, topic, parent, 0)
+            {
+              session.initialize_summary(document_session, topic, parent, 0)
+              |> should.be_ok
+            }
             parent
           }
         }
         connect(
           channels,
-          doc,
-          token_for(doc, ["doc:read", "doc:write", "summary:write"]),
-          doc,
+          document_id,
+          token_for(document_id, ["doc:read", "doc:write", "summary:write"]),
+          document_id,
         )
         let assert Ok(_) = collect_until(sent, "connect_document_success")
         let handle = case kind {
@@ -889,10 +980,10 @@ pub fn summary_proposals_validate_published_head_and_tree_kind_test() {
           True -> json.string(json.to_string(contents))
           False -> contents
         }
-        submit_summary_frame(channels, doc, doc, 1, contents)
+        submit_summary_frame(channels, document_id, document_id, 1, contents)
         let assert Ok(_) = collect_until(sent, "\"summarize\"")
         let assert Ok(#(_, response)) =
-          session.since(document_session, topic, 0)
+          { session.since(document_session, topic, 0) |> should.be_ok }
           |> list.last
         let assert Ok(response_type) =
           json.parse(
@@ -924,9 +1015,9 @@ pub fn summary_proposals_validate_published_head_and_tree_kind_test() {
 
 fn submit_summary_frame(
   channels: beryl.Sockets,
-  doc: String,
+  document_id: String,
   client: String,
-  csn: Int,
+  client_sequence_number: Int,
   contents: json.Json,
 ) -> Nil {
   let payload =
@@ -937,7 +1028,7 @@ fn submit_summary_frame(
         json.preprocessed_array([
           json.preprocessed_array([
             json.object([
-              #("clientSequenceNumber", json.int(csn)),
+              #("clientSequenceNumber", json.int(client_sequence_number)),
               #("referenceSequenceNumber", json.int(0)),
               #("type", json.string("summarize")),
               #("contents", contents),
@@ -949,27 +1040,29 @@ fn submit_summary_frame(
   route(
     channels,
     client,
-    phoenix_event(doc, "submitOp", json.to_string(payload)),
+    phoenix_event(document_id, "submitOp", json.to_string(payload)),
   )
 }
 
-pub fn competing_summaries_publish_only_one_child_then_retry_test() {
-  let doc = "summary-race"
+pub fn competing_summaries_publish_only_one_child_then_retry_test() -> Nil {
+  let document_id = "summary-race"
   let #(channels, document_session, first) = start_socket("summary-a")
   let storage = session.storage(document_session)
-  let topic = store.topic(tenant, doc)
+  let topic = store.topic(tenant, document_id)
   let tree = summary_fixture.tree(storage, topic, "base")
   let head = summary_fixture.commit(storage, topic, tree, [], "initial")
-  session.initialize_summary(document_session, topic, head, 0)
-  let token = token_for(doc, ["doc:read", "doc:write", "summary:write"])
-  connect(channels, doc, token, "summary-a")
+  {
+    session.initialize_summary(document_session, topic, head, 0) |> should.be_ok
+  }
+  let token = token_for(document_id, ["doc:read", "doc:write", "summary:write"])
+  connect(channels, document_id, token, "summary-a")
   let assert Ok(_) = collect_until(first, "connect_document_success")
   let second = attach(channels, "summary-b")
-  connect(channels, doc, token, "summary-b")
+  connect(channels, document_id, token, "summary-b")
   let assert Ok(_) = collect_until(second, "connect_document_success")
   submit_summary_frame(
     channels,
-    doc,
+    document_id,
     "summary-a",
     1,
     summary_fixture.contents(tree, head),
@@ -978,7 +1071,7 @@ pub fn competing_summaries_publish_only_one_child_then_retry_test() {
   let assert Ok(#(a, _)) = session.summary(document_session, topic)
   submit_summary_frame(
     channels,
-    doc,
+    document_id,
     "summary-b",
     1,
     summary_fixture.contents(tree, head),
@@ -987,7 +1080,7 @@ pub fn competing_summaries_publish_only_one_child_then_retry_test() {
   session.summary(document_session, topic) |> should.equal(Ok(#(a, 3)))
   submit_summary_frame(
     channels,
-    doc,
+    document_id,
     "summary-b",
     2,
     summary_fixture.contents(tree, a),

@@ -18,11 +18,11 @@
 ////
 //// Only data that is *not* document-scoped lives in the shared tables below.
 //// A document's own marker, ops, summary pointer, and git objects live in one
-//// DETS file per document — see `floodgate/doc_store` for why, and for the
+//// DETS file per document — see `floodgate/document_store` for why, and for the
 //// ownership and lifetime rules that come with it.
 
 import floodgate/admin_auth.{AdminSession, AdminUser}
-import floodgate/doc_store.{type DocStore}
+import floodgate/document_store.{type DocumentStore}
 import floodgate/store
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -64,22 +64,30 @@ type Tables {
   )
 }
 
-pub type Msg {
+pub type Message {
   Ping(process.Subject(Nil))
 }
 
-pub fn new_name() -> process.Name(Msg) {
+pub fn new_name() -> process.Name(Message) {
   process.new_name("floodgate_shelf_store")
 }
 
 pub fn start_named(
-  name: process.Name(Msg),
-  data_dir: String,
-) -> Result(actor.Started(process.Subject(Msg)), actor.StartError) {
+  name: process.Name(Message),
+  data_directory: String,
+) -> Result(actor.Started(process.Subject(Message)), actor.StartError) {
   actor.new_with_initialiser(5000, fn(self) {
-    ensure_dir(data_dir)
-    let tables = open_tables(data_dir)
-    backfill_indexes(tables)
+    use Nil <- result.try(ensure_directory(data_directory))
+    use tables <- result.try(
+      open_tables(data_directory) |> result.map_error(string.inspect),
+    )
+    use Nil <- result.try(case backfill_indexes(tables) {
+      Ok(Nil) -> Ok(Nil)
+      Error(error) -> {
+        close_tables(tables)
+        Error(string.inspect(error))
+      }
+    })
     publish_tables(name, tables)
     actor.initialised(tables)
     |> actor.returning(self)
@@ -98,66 +106,77 @@ pub fn start_named(
 }
 
 pub fn child_spec(
-  name: process.Name(Msg),
-  data_dir: String,
-) -> supervision.ChildSpecification(process.Subject(Msg)) {
-  supervision.worker(fn() { start_named(name, data_dir) })
+  name: process.Name(Message),
+  data_directory: String,
+) -> supervision.ChildSpecification(process.Subject(Message)) {
+  supervision.worker(fn() { start_named(name, data_directory) })
 }
 
-/// A shelf-backed backend rooted at `data_dir`, with both stores started
-/// eagerly and unsupervised. For tests and embedding; runtimes use `supervised`.
-pub fn new(data_dir: String) -> store.Backend {
-  ensure_dir(data_dir)
-  let tables = open_tables(data_dir)
-  backfill_indexes(tables)
-  backend(fn() { Ok(tables) }, doc_store.started(data_dir), fn(builder) {
-    builder
-  })
+/// Start both stores eagerly under a tree owned by the embedding caller.
+/// Its normal exit also stops the table owners; runtimes use `supervised`.
+pub fn new(data_directory: String) -> Result(store.Backend, actor.StartError) {
+  let name = new_name()
+  let document_store = document_store.new(data_directory)
+  use _ <- result.try(
+    static_supervisor.new(static_supervisor.OneForAll)
+    |> static_supervisor.add(child_spec(name, data_directory))
+    |> document_store.supervise(document_store)
+    |> store.start_supervisor,
+  )
+  Ok(
+    backend(fn() { lookup_tables(name) }, document_store, fn(builder) {
+      builder
+    }),
+  )
 }
 
 /// A shelf backend whose shared table owner and per-document store are both
 /// part of the runtime supervision tree.
-pub fn supervised(data_dir: String) -> store.Backend {
-  from_name(new_name(), data_dir)
+pub fn supervised(data_directory: String) -> store.Backend {
+  from_name(new_name(), data_directory)
 }
 
 /// A supervised shelf backend with an explicit shared-table owner name.
-pub fn from_name(name: process.Name(Msg), data_dir: String) -> store.Backend {
-  let docs = doc_store.new(data_dir)
-  backend(fn() { lookup_tables(name) }, docs, fn(builder) {
+pub fn from_name(
+  name: process.Name(Message),
+  data_directory: String,
+) -> store.Backend {
+  let document_store = document_store.new(data_directory)
+  backend(fn() { lookup_tables(name) }, document_store, fn(builder) {
     builder
-    |> static_supervisor.add(child_spec(name, data_dir))
-    |> doc_store.supervise(docs)
+    |> static_supervisor.add(child_spec(name, data_directory))
+    |> document_store.supervise(document_store)
   })
 }
 
-/// Build the storage boundary over restart-resolved shared tables plus `docs`.
+/// Build the storage boundary over shared tables and the document store.
 fn backend(
   resolve: fn() -> Result(Tables, Nil),
-  docs: DocStore,
+  document_store: DocumentStore,
   supervise: fn(static_supervisor.Builder) -> static_supervisor.Builder,
 ) -> store.Backend {
   store.Backend(
     supervise: supervise,
-    open: fn() { Nil },
-    put_document: fn(topic) { doc_store.put_marker(docs, topic) },
-    has_document: fn(topic) { doc_store.has_marker(docs, topic) },
+    open: fn() { resolve() |> result.map(fn(_) { Nil }) },
+    put_document: fn(topic) { document_store.put_marker(document_store, topic) },
+    has_document: fn(topic) { document_store.has_marker(document_store, topic) },
     put_op: fn(topic, sequence_number, contents) {
-      doc_store.put_op(docs, topic, sequence_number, contents)
+      document_store.put_op(document_store, topic, sequence_number, contents)
     },
-    get_ops: fn(topic) { doc_store.get_ops(docs, topic) },
+    get_ops: fn(topic) { document_store.get_ops(document_store, topic) },
     put_summary: fn(topic, handle, sequence_number) {
-      doc_store.put_summary(docs, topic, handle, sequence_number)
+      document_store.put_summary(document_store, topic, handle, sequence_number)
     },
-    get_summary: fn(topic) { doc_store.get_summary(docs, topic) },
+    get_summary: fn(topic) { document_store.get_summary(document_store, topic) },
     put_object: fn(topic, sha, data) {
-      doc_store.put_object(docs, topic, sha, data)
+      document_store.put_object(document_store, topic, sha, data)
     },
     // Legacy objects remain readable from the old shared table.
     get_object: fn(topic, sha) {
-      case doc_store.get_object(docs, topic, sha) {
+      case document_store.get_object(document_store, topic, sha) {
         Ok(data) -> Ok(data)
-        Error(Nil) ->
+        Error(store.Unavailable) -> Error(store.Unavailable)
+        Error(store.NotFound) ->
           optional(
             run(resolve, fn(tables) {
               set.lookup(from: tables.objects, key: #(topic, sha))
@@ -196,15 +215,14 @@ fn backend(
       )
     },
     list_refs: fn(tenant) {
-      let assert Ok(refs) =
-        run(resolve, fn(tables) { list_refs(tables, tenant) })
-      refs
+      run(resolve, fn(tables) { list_refs(tables, tenant) })
+      |> result.replace_error(Nil)
     },
     create_tenant: fn(name) {
       let id = store.generate_tenant_id()
       let secret1 = store.generate_tenant_secret()
       let secret2 = store.generate_tenant_secret()
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.insert(into: tables.tenants, key: id, value: #(
             name,
@@ -212,7 +230,9 @@ fn backend(
             secret2,
           ))
         })
-      store.TenantWithSecrets(id:, name:, secret1:, secret2:)
+        |> result.replace_error(Nil),
+      )
+      Ok(store.TenantWithSecrets(id:, name:, secret1:, secret2:))
     },
     get_tenant: fn(id) {
       run(resolve, fn(tables) { set.lookup(from: tables.tenants, key: id) })
@@ -239,7 +259,7 @@ fn backend(
       |> optional
     },
     register_tenant: fn(id, secret) {
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.insert(into: tables.tenants, key: id, value: #(
             id,
@@ -247,31 +267,38 @@ fn backend(
             store.generate_tenant_secret(),
           ))
         })
-      Nil
+        |> result.replace_error(Nil),
+      )
+      Ok(Nil)
     },
     unregister_tenant: fn(id) {
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.delete_key(from: tables.tenants, key: id)
         })
-      Nil
+        |> result.replace_error(Nil),
+      )
+      Ok(Nil)
     },
     tenant_exists: fn(id) {
-      let assert Ok(found) =
-        run(resolve, fn(tables) { set.member(of: tables.tenants, key: id) })
-      found
+      run(resolve, fn(tables) { set.member(of: tables.tenants, key: id) })
+      |> result.replace_error(Nil)
     },
     list_tenants: fn() {
-      let assert Ok(tenants) =
+      use tenants <- result.try(
         run(resolve, fn(tables) { set.to_list(from: tables.tenants) })
-      tenants
-      |> list.map(fn(entry) {
-        let #(id, data) = entry
-        store.TenantInfo(id:, name: data.0)
-      })
+        |> result.replace_error(Nil),
+      )
+      Ok(
+        tenants
+        |> list.map(fn(entry) {
+          let #(id, data) = entry
+          store.TenantInfo(id:, name: data.0)
+        }),
+      )
     },
     put_admin_user: fn(user) {
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.insert(into: tables.admin_users, key: user.id, value: #(
             user.github_username,
@@ -280,7 +307,9 @@ fn backend(
             user.created_at,
           ))
         })
-      Nil
+        |> result.replace_error(Nil),
+      )
+      Ok(Nil)
     },
     get_admin_user: fn(id) {
       run(resolve, fn(tables) { set.lookup(from: tables.admin_users, key: id) })
@@ -291,12 +320,11 @@ fn backend(
       |> optional
     },
     admin_user_count: fn() {
-      let assert Ok(count) =
-        run(resolve, fn(tables) { set.size(of: tables.admin_users) })
-      count
+      run(resolve, fn(tables) { set.size(of: tables.admin_users) })
+      |> result.replace_error(Nil)
     },
     put_admin_session: fn(session) {
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.insert(into: tables.admin_sessions, key: session.id, value: #(
             session.user_id,
@@ -304,7 +332,9 @@ fn backend(
             session.expires_at,
           ))
         })
-      Nil
+        |> result.replace_error(Nil),
+      )
+      Ok(Nil)
     },
     get_admin_session: fn(id) {
       run(resolve, fn(tables) {
@@ -317,11 +347,13 @@ fn backend(
       |> optional
     },
     delete_admin_session: fn(id) {
-      let assert Ok(Nil) =
+      use Nil <- result.try(
         run(resolve, fn(tables) {
           set.delete_key(from: tables.admin_sessions, key: id)
         })
-      Nil
+        |> result.replace_error(Nil),
+      )
+      Ok(Nil)
     },
   )
 }
@@ -342,7 +374,8 @@ fn run_attempt(
     Ok(tables) ->
       case operation(tables) {
         Error(shelf.TableClosed) -> retry(resolve, operation, attempts)
-        result -> result
+        Ok(value) -> Ok(value)
+        Error(error) -> Error(error)
       }
     Error(Nil) -> retry(resolve, operation, attempts)
   }
@@ -362,15 +395,12 @@ fn retry(
   }
 }
 
-/// `NotFound` is the domain answer for a read; any other shelf error is a
-/// storage fault the caller cannot act on, so crash the calling process and
-/// let its supervisor deal with it rather than disguising the fault as an
-/// absent value.
-fn optional(result: Result(a, shelf.ShelfError)) -> Result(a, Nil) {
+/// Keep missing keys distinct from corrupt or unavailable storage.
+fn optional(result: Result(a, shelf.ShelfError)) -> Result(a, store.ReadError) {
   case result {
     Ok(value) -> Ok(value)
-    Error(shelf.NotFound) -> Error(Nil)
-    Error(error) -> panic as { "shelf storage error: " <> string.inspect(error) }
+    Error(shelf.NotFound) -> Error(store.NotFound)
+    Error(_) -> Error(store.Unavailable)
   }
 }
 
@@ -474,101 +504,164 @@ fn retry_create_ref(
   }
 }
 
-fn open_tables(data_dir: String) -> Tables {
-  Tables(
-    objects: open(
-      data_dir,
-      "floodgate_objects",
-      "objects.dets",
-      string_pair_key(),
-      decode.string,
-    ),
-    refs: open(
-      data_dir,
-      "floodgate_refs",
-      "refs.dets",
-      string_pair_key(),
-      decode.string,
-    ),
-    refs_index: open_bag(
-      data_dir,
-      "floodgate_refs_index",
-      "refs_index.dets",
-      decode.string,
-      decode.string,
-    ),
-    tenants: open(
-      data_dir,
-      "floodgate_tenants",
-      "tenants.dets",
-      decode.string,
-      tenant_value(),
-    ),
-    admin_users: open(
-      data_dir,
-      "floodgate_admin_users",
-      "admin_users.dets",
-      decode.string,
-      admin_user_value(),
-    ),
-    admin_sessions: open(
-      data_dir,
-      "floodgate_admin_sessions",
-      "admin_sessions.dets",
-      decode.string,
-      admin_session_value(),
-    ),
-  )
+fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
+  use objects <- result.try(open(
+    data_directory,
+    "floodgate_objects",
+    "objects.dets",
+    string_pair_key(),
+    decode.string,
+  ))
+  case
+    {
+      use refs <- result.try(open(
+        data_directory,
+        "floodgate_refs",
+        "refs.dets",
+        string_pair_key(),
+        decode.string,
+      ))
+      case
+        {
+          use refs_index <- result.try(open_bag(
+            data_directory,
+            "floodgate_refs_index",
+            "refs_index.dets",
+            decode.string,
+            decode.string,
+          ))
+          case
+            {
+              use tenants <- result.try(open(
+                data_directory,
+                "floodgate_tenants",
+                "tenants.dets",
+                decode.string,
+                tenant_value(),
+              ))
+              case
+                {
+                  use admin_users <- result.try(open(
+                    data_directory,
+                    "floodgate_admin_users",
+                    "admin_users.dets",
+                    decode.string,
+                    admin_user_value(),
+                  ))
+                  case
+                    {
+                      use admin_sessions <- result.try(open(
+                        data_directory,
+                        "floodgate_admin_sessions",
+                        "admin_sessions.dets",
+                        decode.string,
+                        admin_session_value(),
+                      ))
+                      Ok(Tables(
+                        objects:,
+                        refs:,
+                        refs_index:,
+                        tenants:,
+                        admin_users:,
+                        admin_sessions:,
+                      ))
+                    }
+                  {
+                    Ok(tables) -> Ok(tables)
+                    Error(error) -> {
+                      let _ = set.close(admin_users)
+                      Error(error)
+                    }
+                  }
+                }
+              {
+                Ok(tables) -> Ok(tables)
+                Error(error) -> {
+                  let _ = set.close(tenants)
+                  Error(error)
+                }
+              }
+            }
+          {
+            Ok(tables) -> Ok(tables)
+            Error(error) -> {
+              let _ = bag.close(refs_index)
+              Error(error)
+            }
+          }
+        }
+      {
+        Ok(tables) -> Ok(tables)
+        Error(error) -> {
+          let _ = set.close(refs)
+          Error(error)
+        }
+      }
+    }
+  {
+    Ok(tables) -> Ok(tables)
+    Error(error) -> {
+      let _ = set.close(objects)
+      Error(error)
+    }
+  }
 }
 
 fn open(
-  data_dir: String,
+  data_directory: String,
   name: String,
   path: String,
   key: decode.Decoder(k),
   value: decode.Decoder(v),
-) -> PSet(k, v) {
+) -> Result(PSet(k, v), shelf.ShelfError) {
   let config =
-    shelf.config(name: name, path: path, base_directory: data_dir)
+    shelf.config(name: name, path: path, base_directory: data_directory)
     |> shelf.write_mode(mode: shelf.WriteThrough)
-  let assert Ok(table) = set.open_config(config: config, key: key, value: value)
-  make_table_public(table)
+  set.open_config(config: config, key: key, value: value)
+  |> result.map(make_table_public)
 }
 
 /// Fill missing ref-index entries from the authoritative refs table.
 ///
 /// This repairs both a missing pre-index file and a partially written index.
-/// Document ops no longer need a shared index because they live in `doc_store`.
-fn backfill_indexes(tables: Tables) -> Nil {
-  let assert Ok(ref_count) = set.size(of: tables.refs)
-  let assert Ok(ref_index_count) = bag.size(of: tables.refs_index)
+/// Document ops no longer need a shared index because they live in `document_store`.
+fn backfill_indexes(tables: Tables) -> Result(Nil, shelf.ShelfError) {
+  use ref_count <- result.try(set.size(of: tables.refs))
+  use ref_index_count <- result.try(bag.size(of: tables.refs_index))
   case ref_index_count < ref_count {
     True -> {
-      let assert Ok(refs) = set.to_list(from: tables.refs)
-      refs
-      |> list.each(fn(entry) {
+      use refs <- result.try(set.to_list(from: tables.refs))
+      list.try_each(refs, fn(entry) {
         let #(#(tenant, ref), _sha) = entry
-        let assert Ok(Nil) =
-          bag.insert(into: tables.refs_index, key: tenant, value: ref)
-        Nil
+        bag.insert(into: tables.refs_index, key: tenant, value: ref)
       })
     }
-    False -> Nil
+    False -> Ok(Nil)
   }
 }
 
+fn close_tables(tables: Tables) -> Nil {
+  let _ = set.close(tables.objects)
+  let _ = set.close(tables.refs)
+  let _ = bag.close(tables.refs_index)
+  let _ = set.close(tables.tenants)
+  let _ = set.close(tables.admin_users)
+  let _ = set.close(tables.admin_sessions)
+  Nil
+}
+
 fn open_bag(
-  data_dir: String,
+  data_directory: String,
   name: String,
   path: String,
   key: decode.Decoder(k),
   value: decode.Decoder(v),
-) -> PBag(k, v) {
+) -> Result(PBag(k, v), shelf.ShelfError) {
   let config =
-    shelf.config(name: name, path: path, base_directory: data_dir)
+    shelf.config(name: name, path: path, base_directory: data_directory)
     |> shelf.write_mode(mode: shelf.WriteThrough)
-  let assert Ok(table) = bag.open_config(config: config, key: key, value: value)
-  make_bag_public(table)
+  bag.open_config(config: config, key: key, value: value)
+  |> result.map(make_bag_public)
 }
 
 fn string_pair_key() -> decode.Decoder(#(String, String)) {
@@ -600,7 +693,7 @@ fn admin_session_value() -> decode.Decoder(#(String, Int, Int)) {
 }
 
 @external(erlang, "floodgate_shelf_ffi", "ensure_dir")
-fn ensure_dir(dir: String) -> Nil
+fn ensure_directory(directory: String) -> Result(Nil, String)
 
 @external(erlang, "floodgate_shelf_ffi", "make_table_public")
 fn make_table_public(table: PSet(k, v)) -> PSet(k, v)
@@ -611,7 +704,7 @@ fn make_table_public(table: PSet(k, v)) -> PSet(k, v)
 fn make_bag_public(table: PBag(k, v)) -> PBag(k, v)
 
 @external(erlang, "floodgate_shelf_ffi", "publish_tables")
-fn publish_tables(name: process.Name(Msg), tables: Tables) -> Nil
+fn publish_tables(name: process.Name(Message), tables: Tables) -> Nil
 
 @external(erlang, "floodgate_shelf_ffi", "lookup_tables")
-fn lookup_tables(name: process.Name(Msg)) -> Result(Tables, Nil)
+fn lookup_tables(name: process.Name(Message)) -> Result(Tables, Nil)
