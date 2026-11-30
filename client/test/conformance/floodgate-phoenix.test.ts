@@ -10,7 +10,7 @@
  * Opt-in, like the Routerlicious suite — these never run on a bare
  * `vitest run`:
  *
- *   just test-floodgate-dual-mode
+ *   just test-dual-mode
  *
  * or, against an already-running server:
  *

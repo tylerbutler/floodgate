@@ -1,4 +1,5 @@
 ---
+import { execSync } from "node:child_process";
 import "../styles/global.css";
 
 interface Props {
@@ -11,6 +12,24 @@ const { title, description, path } = Astro.props;
 
 const ogImage = new URL("/og.png", Astro.site ?? Astro.url);
 const canonical = new URL(path, Astro.site ?? Astro.url);
+
+// The commit this build came from, read at build time. Left out when the build
+// does not run inside a Git checkout.
+const commit = (() => {
+	try {
+		return execSync("git rev-parse HEAD", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return undefined;
+	}
+})();
+
+// Design notes (kept out of the rendered HTML):
+// THESIS: Floodgate is a live operations wall where one document can fail and recover without disturbing its neighbors; it refuses the generic developer hero and feature-card grid.
+// OWN-WORLD: Deep navy panels, warm white reading fields, yellow action cards, and red, green, and blue state strips form a powder-coated incident-command system.
+// STORY: Visitors see fault isolation happen, understand the dual-protocol server, and launch it with Docker from the first viewport.
+// FIRST VIEWPORT: A large promise spans the wall above a live document recovery lane and a fixed Docker run card; navigation stays compact at the top edge.
+// FORM: Operations Status Wall, sixth grounded direction, seed 52f56dfd.
+// FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
 ---
 
 <!doctype html>
@@ -35,14 +54,6 @@ const canonical = new URL(path, Astro.site ?? Astro.url);
 		<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2310233f'/%3E%3Cpath d='M3 4h10v2H5v2h6v2H5v3H3z' fill='%23f0b429'/%3E%3C/svg%3E" />
 	</head>
 	<body>
-		<!--
-		THESIS: Floodgate is a live operations wall where one document can fail and recover without disturbing its neighbors; it refuses the generic developer hero and feature-card grid.
-		OWN-WORLD: Deep navy panels, warm white reading fields, yellow action cards, and red, green, and blue state strips form a powder-coated incident-command system.
-		STORY: Visitors see fault isolation happen, understand the dual-protocol server, and launch it with Docker from the first viewport.
-		FIRST VIEWPORT: A large promise spans the wall above a live document recovery lane and a fixed Docker run card; navigation stays compact at the top edge.
-		FORM: Operations Status Wall, sixth grounded direction, seed 52f56dfd.
-		FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
-		-->
 		<a class="skip-link" href="#main-content">skip to content</a>
 		<div class="term-bar">
 			<div class="term-bar__inner">
@@ -64,6 +75,11 @@ const canonical = new URL(path, Astro.site ?? Astro.url);
 		<footer class="term-foot">
 			<span class="term-foot__status"><span aria-hidden="true"></span> Floodgate project</span>
 			<a href="https://github.com/tylerbutler/floodgate" rel="noopener external">Source on GitHub</a>
+			{commit && (
+				<a href={`https://github.com/tylerbutler/floodgate/commit/${commit}`} rel="noopener external">
+					Built from <code>{commit.slice(0, 7)}</code>
+				</a>
+			)}
 			<a href="https://github.com/tylerbutler/floodgate/blob/main/LICENSE" rel="noopener external">MIT License</a>
 			<span>By Tyler Butler</span>
 		</footer>

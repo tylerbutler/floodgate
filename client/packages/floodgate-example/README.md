@@ -1,6 +1,6 @@
 # @tylerbu/floodgate-example
 
-Collaborative DiceRoller using [Floodgate](../../docs/) and the official
+Collaborative DiceRoller using [Floodgate](../../../README.md) and the official
 `@fluidframework/routerlicious-driver` via `@tylerbu/floodgate-client`.
 
 The dice value is stored in a `SharedMap` and synchronized in real-time
@@ -8,12 +8,22 @@ across all connected clients.
 
 ## Standalone usage
 
-Start the Floodgate server (Task 3), then run the Vite dev server:
+Start a Floodgate server whose token-mint secret matches this app's default.
+From the repository root:
+
+```bash
+FLOODGATE_TOKEN_MINT_SECRET=floodgate-example-mint-secret just run
+```
+
+Then, in this package, run the Vite dev server:
 
 ```bash
 pnpm dev
 # → http://localhost:3001
 ```
+
+To use the Docker Compose server instead, set
+`VITE_FLOODGATE_TOKEN_MINT_SECRET=dev-token-mint-secret`.
 
 Open the app in multiple browser tabs. The URL hash contains the document ID —
 share it to collaborate. When no hash is present, a new document is created
@@ -29,14 +39,13 @@ automatically.
 | `VITE_FLOODGATE_TOKEN_MINT_SECRET` | `floodgate-example-mint-secret` | **⚠️ Dev-only** token mint secret |
 
 > **⚠️ WARNING:** The default `VITE_FLOODGATE_TOKEN_MINT_SECRET` is a
-> development-only credential that matches the Task 3 Floodgate server's
-> `FLOODGATE_TOKEN_MINT_SECRET`. **Never expose or reuse this value in
+> development-only credential that matches the server command above. **Never expose or reuse this value in
 > production.**
 
 ## Sandbag usage
 
 Import the `./sandbag` entry to embed the DiceRoller inside
-[Sandbag](../sandbag):
+[Sandbag](https://github.com/tylerbutler/levee/tree/main/client/packages/sandbag):
 
 ```typescript
 import floodgateDiceRoller from "@tylerbu/floodgate-example/sandbag";

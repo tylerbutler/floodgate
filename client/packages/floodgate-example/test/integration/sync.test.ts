@@ -12,7 +12,7 @@
  *   FLOODGATE_INTEGRATION=1 vitest run test/integration
  *
  * Or via the justfile recipe (starts + stops server automatically):
- *   just test-floodgate-sync
+ *   just test-example
  *
  * When FLOODGATE_INTEGRATION is not set, all tests are silently skipped so
  * this file can be present in the workspace without breaking `pnpm test`.
@@ -86,7 +86,7 @@ describe.skipIf(!isLive)("Floodgate two-client SharedMap sync", () => {
 		if (!reachable) {
 			throw new Error(
 				`Floodgate server not reachable at ${HTTP_URL}. ` +
-					"Start it with: just floodgate-server",
+					"Start it with: FLOODGATE_TOKEN_MINT_SECRET=floodgate-example-mint-secret just run",
 			);
 		}
 

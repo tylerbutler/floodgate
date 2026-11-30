@@ -11,7 +11,7 @@ import {
  * Default token mint credential for local development.
  *
  * @remarks
- * **⚠️ DEV-ONLY.** Matches `FLOODGATE_TOKEN_MINT_SECRET` on the Task 3
+ * **⚠️ DEV-ONLY.** Matches `FLOODGATE_TOKEN_MINT_SECRET` on the local
  * Floodgate server. NEVER use this value in production.
  */
 export const DEV_ONLY_MINT_CREDENTIAL = "floodgate-example-mint-secret";

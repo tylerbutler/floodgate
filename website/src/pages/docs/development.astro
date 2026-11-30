@@ -5,40 +5,61 @@ import DocsNode from "../../layouts/DocsNode.astro";
 
 <DocsNode
 	slug="development"
-	description="Build, test, and format Floodgate, plus the conformance suites that check it against Levee."
+	description="Build, test, and format Floodgate, plus the conformance suites that check it against Fluid's own tests."
 >
+	<h2 class="rule-label">tools</h2>
+	<p>
+		The repository pins Gleam, Erlang, rebar3, and Trellis in{" "}
+		<code>mise.toml</code>. The client workspace and the website also need
+		Node.js and pnpm.
+	</p>
+	<Cmd command="mise install" />
+
 	<h2 class="rule-label">build, test, format, run</h2>
+	<p>
+		These recipes cover the server, the admin UI, the TypeScript client
+		workspace, and the website.
+	</p>
 	<Cmd command="just build" />
-	<p class="note">or: <code>gleam build --target erlang</code></p>
 	<Cmd command="just test" />
-	<p class="note">or: <code>gleam test</code></p>
 	<Cmd command="just format" />
 	<Cmd command="just run" />
+	<p class="note">
+		For Gleam-only work: <code>trellis run check</code>,{" "}
+		<code>trellis run test</code>, or <code>trellis run format --check</code>.
+		Add <code>floodgate</code> or <code>floodgate_admin</code> to select one
+		package.
+	</p>
 
 	<h2 class="rule-label">conformance suites</h2>
 	<p>
-		These live in the Levee repository's client workspace and run against a
-		live server:
+		Each recipe starts its own memory-backed Floodgate server, runs the
+		suite against it, and stops it.
 	</p>
-	<Cmd command="just test-floodgate-dual-mode" />
-	<p class="note">both wire protocols, one process</p>
-	<Cmd command="just test-levee-suite-vs-floodgate" />
-	<p class="note">Levee's own suites, repointed at Floodgate</p>
+	<Cmd command="just test-fluid-canonical ../FluidFramework" />
+	<p class="note">
+		Fluid's <strong>unmodified</strong> real-service end-to-end suite, with
+		only its Routerlicious endpoint pointed at Floodgate. Pass the path to a
+		FluidFramework checkout.
+	</p>
+	<Cmd command="just test-dual-mode" />
+	<p class="note">Routerlicious and Phoenix Channels conformance suites, one server process</p>
+	<Cmd command="just test-example" />
+	<p class="note">
+		example app integration; <code>just test-todo</code> and{" "}
+		<code>just test-presence</code> cover the other two examples
+	</p>
 	<p>
-		<code>test-levee-suite-vs-floodgate</code> runs Levee's{" "}
-		<strong>unmodified</strong> integration suites (<code>levee-driver</code>,{" "}
-		<code>levee-client</code>, <code>levee-example</code>) against a
-		containerised Floodgate, repointed only via{" "}
-		<code>LEVEE_HTTP_URL</code>/<code>LEVEE_SOCKET_URL</code>/
-		<code>LEVEE_TENANT_KEY</code>. Nothing in those suites is
-		Floodgate-aware, so a failure there is a real behavioral difference
-		between the servers.
+		CI runs the Fluid suite and both conformance suites on pull requests and
+		on pushes to <code>main</code>. Nothing in the Fluid suite is
+		Floodgate-aware, so a failure there shows a real behavioral difference
+		from the reference server.
 	</p>
 
 	<h2 class="rule-label">architecture</h2>
 	<p>
 		Floodgate composes several sibling libraries rather than implementing
 		the protocol itself — see <a href="/architecture">architecture</a> for
-		the process tree and what each one owns.
+		the supervision tree and what each one owns.
 	</p>
 </DocsNode>

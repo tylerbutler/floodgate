@@ -41,7 +41,7 @@ export const docNodes: DocNode[] = [
 		slug: "development",
 		href: "/docs/development",
 		title: "Development",
-		summary: "Build, test, and the cross-server conformance suites.",
+		summary: "Build, test, and the conformance suites.",
 	},
 ];
 

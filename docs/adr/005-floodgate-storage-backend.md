@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-07-14
 - **Updated:** 2026-08-10
-- **Related:** [ADR-001](001-ets-public-access.md) (public ETS access),
+- **Related:** [ADR-001](https://github.com/tylerbutler/levee/blob/main/docs/adr/001-ets-public-access.md) (public ETS access),
   [ADR-004](004-coexisting-client-stacks.md) (Levee and Floodgate are decoupled,
   independently supported server stacks)
 

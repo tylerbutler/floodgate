@@ -32,9 +32,12 @@ import DocsNode from "../../layouts/DocsNode.astro";
 	<p>
 		That is Floodgate serving both wire protocols from one process:{" "}
 		<code>/socket.io/</code> for the official Fluid drivers, and{" "}
-		<code>/socket/websocket</code> for Phoenix Channels clients. Point a{" "}
-		<a href="https://fluidframework.com" rel="noopener external">Fluid Framework</a> app at{" "}
-		<code>http://localhost:3000</code> and it will connect.
+		<code>/socket/websocket</code> for Phoenix Channels clients. To connect a{" "}
+		<a href="https://fluidframework.com" rel="noopener external">Fluid Framework</a> app,
+		point it at <code>http://localhost:3000</code> with tenant{" "}
+		<code>fluid</code>, and get its tokens from{" "}
+		<code>POST /api/tenants/fluid/token-mint</code> with the bearer
+		credential <code>dev-token-mint-secret</code>.
 	</p>
 
 	<h2 class="rule-label">what the Compose file assumes</h2>
@@ -44,8 +47,29 @@ import DocsNode from "../../layouts/DocsNode.astro";
 		(<code>FLOODGATE_JWT_SECRET=dev-tenant-secret-key</code>, a token-mint
 		secret, and an admin key), and it sets{" "}
 		<code>FLOODGATE_ALLOWED_ORIGINS=*</code> so browser clients on any
-		origin can connect. Replace all of them before this faces anything real
-		— every value is listed in <a href="/docs/configuration">Configuration</a>.
+		origin can connect. It also builds the Dockerfile's <code>local</code>{" "}
+		target, which turns on passwordless admin access at{" "}
+		<code>/admin</code>. That is safe only because Compose binds the port to{" "}
+		<code>127.0.0.1</code>. Before this faces anything real, replace every
+		secret, set the allowed origins, and use the default image target or the
+		published image below. Every value is listed in{" "}
+		<a href="/docs/configuration">Configuration</a>.
+	</p>
+
+	<h2 class="rule-label" id="published-image">use the published image</h2>
+	<p>
+		CI publishes an authenticated image to{" "}
+		<code>ghcr.io/tylerbutler/floodgate</code>. It includes the admin UI
+		and does not turn on the local admin bypass. The <code>edge</code> tag
+		follows the latest successful build of <code>main</code>. Set{" "}
+		<code>FLOODGATE_JWT_SECRET</code> to your own secret first.
+	</p>
+	<Cmd command={'docker run -d --name floodgate -p 127.0.0.1:3000:3000 -e FLOODGATE_JWT_SECRET="$FLOODGATE_JWT_SECRET" -v floodgate-data:/data ghcr.io/tylerbutler/floodgate:edge'} />
+	<p class="note">
+		The named volume keeps document and tenant data when you replace the
+		container. The{" "}
+		<a href="https://github.com/tylerbutler/floodgate#published-container-images" rel="noopener external">README</a>{" "}
+		lists the other image tags and how to pin a digest.
 	</p>
 
 	<h2 class="rule-label">operating it</h2>

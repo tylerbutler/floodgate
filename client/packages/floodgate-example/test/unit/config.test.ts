@@ -95,7 +95,7 @@ describe("DEV_ONLY_MINT_CREDENTIAL", () => {
 		expect(DEV_ONLY_MINT_CREDENTIAL.length).toBeGreaterThan(0);
 	});
 
-	it("equals the Task 3 development-only credential", () => {
+	it("equals the development-only credential", () => {
 		expect(DEV_ONLY_MINT_CREDENTIAL).toBe("floodgate-example-mint-secret");
 	});
 });

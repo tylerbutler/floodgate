@@ -6,31 +6,31 @@ import Terminal from "../layouts/Terminal.astro";
 const bootLines = [
 	{ text: "loading spillway protocol engine…", tag: "boot" },
 	{ text: "loading beryl socket runtime…", tag: "boot" },
-	{ text: "binding localhost:3000", tag: "net" },
+	{ text: "binding localhost:3000", tag: "network" },
 	{ text: "listening — official Fluid/Routerlicious drivers", tag: "socket.io", ok: true },
-	{ text: "listening — Phoenix Channels (levee-driver, levee-client)", tag: "phx", ok: true },
+	{ text: "listening — Phoenix Channels (levee-driver, levee-client)", tag: "phoenix", ok: true },
 	{ text: "floodgate is up. two protocols, one process.", tag: "ready", ok: true },
 ];
 
 const whyBeam = [
-	{ text: "restart_strategy: one_for_one", tag: "sup" },
-	{ text: "each document session is its own isolated process", tag: "sup" },
-	{ text: "a crashed session does not take the node down", tag: "sup" },
+	{ text: "each document is its own isolated actor process", tag: "supervisor" },
+	{ text: "a crashed document actor does not take the node down", tag: "supervisor" },
+	{ text: "the next request rebuilds that document from storage", tag: "supervisor" },
 	{ text: "protocol logic is compiled and type-checked before it ever runs", tag: "gleam" },
 ];
 
 const capabilities = [
-	{ tag: "proto", label: "dual-mode wire protocols", detail: "Socket.IO + Phoenix Channels, from one process" },
+	{ tag: "protocol", label: "dual-mode wire protocols", detail: "Socket.IO + Phoenix Channels, from one process" },
 	{ tag: "presence", label: "presence_v1", detail: "server-backed roster, both endpoints, no client heartbeat needed" },
-	{ tag: "storage", label: "git-like storage", detail: "blobs, trees, commits, refs — per tenant" },
+	{ tag: "storage", label: "git-like storage", detail: "blobs, trees, commits, refs; summary history per document" },
 	{ tag: "tenancy", label: "multi-tenancy", detail: "dynamic tenants, two rotating JWT secret slots each" },
-	{ tag: "deploy", label: "self-hosted", detail: "single binary or `docker compose up`" },
+	{ tag: "deploy", label: "self-hosted", detail: "Docker image or Erlang release" },
 ];
 ---
 
 <Terminal
 	title="Floodgate — a Fluid Framework server on the BEAM"
-	description="Floodgate is a Fluid Framework server written in Gleam, running on the BEAM. Dual-mode wire protocols, one process, fault-tolerant by construction."
+	description="Floodgate is a Fluid Framework server written in Gleam, running on the BEAM. Dual-mode wire protocols, one process, each document isolated in its own actor."
 	path="/"
 >
 	<header class="hero">
@@ -48,7 +48,7 @@ const capabilities = [
 				<a class="text-action" href="/architecture">See how isolation works</a>
 			</div>
 			<p class="hero__mobile-proof">
-				One document restarts. Every other session stays untouched.
+				One document crashes and reloads. Every other document stays untouched.
 			</p>
 		</div>
 
@@ -67,7 +67,7 @@ const capabilities = [
 
 	<section class="boot-proof" aria-labelledby="boot-proof-title">
 		<h2 class="rule-label" id="boot-proof-title">one server, two protocols</h2>
-		<ul class="log" data-reveal aria-label="Floodgate startup log">
+		<ul class="log" data-reveal aria-label="Illustrative Floodgate startup sequence">
 			{bootLines.map((line, i) => (
 				<li style={`--i:${i}`}>
 					<span class="log__tag">[{line.tag}]</span>{" "}
@@ -75,6 +75,7 @@ const capabilities = [
 				</li>
 			))}
 		</ul>
+		<p class="note">Illustrative startup sequence, not real log output.</p>
 	</section>
 
 	<h2 class="rule-label">why the BEAM</h2>
@@ -87,10 +88,10 @@ const capabilities = [
 	</ul>
 	<p>
 		Gleam compiles to the same virtual machine that has run telecom switches
-		for decades. Every document gets its own supervised process: one
-		session crashing and restarting is normal operation, not an incident,
-		and the sequencing logic that decides what happened next is checked by
-		the compiler before it ships.
+		for decades. Every document gets its own actor process. If one crashes,
+		the next request for that document starts a new actor from storage:
+		that is normal operation, not an incident. The compiler type-checks the
+		sequencing logic before it ships.
 	</p>
 
 	<h2 class="rule-label">capabilities</h2>
@@ -110,16 +111,16 @@ const capabilities = [
 	<Cmd command="docker compose up -d --wait" />
 	<p class="note">
 		starts on http://localhost:3000. The included Compose file uses known
-		development credentials and permissive browser origins; replace both
-		before deploying. Full steps in{" "}
+		development credentials, permissive browser origins, and passwordless
+		local admin access; replace all three before deploying. Full steps in{" "}
 		<a href="/docs/getting-started">getting started</a>.
 	</p>
 	<p>
-		Floodgate is checked against Levee's <strong>unmodified</strong>{" "}
-		integration suites for <code>levee-driver</code>, <code>levee-client</code>,
-		and <code>levee-example</code>. The suites are repointed only by
-		environment variable, so a failure reveals a real behavioral difference
-		between the servers.{" "}
+		CI runs Fluid Framework's own <strong>unmodified</strong> end-to-end
+		suite against Floodgate. Only the Routerlicious endpoint is changed,
+		so a failure shows a real difference from the reference server. CI
+		also runs Routerlicious and Phoenix Channels conformance suites against
+		one Floodgate process.{" "}
 		<a href="/docs/development">Review the conformance test setup.</a>
 	</p>
 	<p class="note">Performance benchmarks are not published yet.</p>

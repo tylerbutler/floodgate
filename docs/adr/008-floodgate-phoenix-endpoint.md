@@ -4,7 +4,7 @@
 - **Date:** 2026-08-04 (implemented 2026-08-04)
 - **Related:** [ADR-004](004-coexisting-client-stacks.md) (coexisting client
   stacks), [ADR-005](005-floodgate-storage-backend.md) (shelf storage),
-  [ADR-007](007-signet-token-library.md) (signet tokens), the
+  [ADR-007](https://github.com/tylerbutler/levee/blob/main/docs/adr/007-signet-token-library.md) (signet tokens), the
   `levee_protocol → spillway` convergence.
 
 ## Context

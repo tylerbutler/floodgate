@@ -26,7 +26,7 @@ import DocsNode from "../../layouts/DocsNode.astro";
 
 	<ul class="log log--static tree-list" aria-label="Presence commands">
 		<li><code>joinPresence</code> <span class="note">{`{"meta": {...}}`} → presence_state to that socket, then presence_diff to the topic</span></li>
-		<li><code>updatePresence</code> <span class="note">{`{"meta": {...}}`} → presence_diff carrying the leave, then one carrying the join</span></li>
+		<li><code>updatePresence</code> <span class="note">{`{"meta": {...}}`} → one presence_diff carrying the old leave and the new join</span></li>
 		<li><code>leavePresence</code> <span class="note">{`{}`} → presence_diff carrying the leave</span></li>
 	</ul>
 

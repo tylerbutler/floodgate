@@ -3,8 +3,7 @@
 A Floodgate adaptation of Fluid Framework's
 [Presence Tracker sample](https://github.com/microsoft/FluidFramework/tree/main/examples/apps/presence-tracker).
 It uses the official `@fluidframework/presence` APIs with
-`@tylerbu/floodgate-client`, while keeping the existing Levee Presence app
-independent.
+`@tylerbu/floodgate-client`.
 
 The demo shares normalized cursors, window focus, participant status, and emoji
 notifications. These values are ephemeral and are not written to the Fluid
@@ -12,11 +11,22 @@ document.
 
 ## Run
 
+Start a Floodgate server whose token-mint secret matches this app's default.
+From the repository root:
+
 ```bash
-just floodgate-presence
-# Floodgate server: http://localhost:3000
-# Presence demo:    http://localhost:3003
+FLOODGATE_TOKEN_MINT_SECRET=floodgate-example-mint-secret just run
 ```
+
+Then, in this package, run the Vite dev server:
+
+```bash
+pnpm dev
+# → http://localhost:3003
+```
+
+To use the Docker Compose server instead, set
+`VITE_FLOODGATE_TOKEN_MINT_SECRET=dev-token-mint-secret`.
 
 Open the URL in another tab with the same hash to join the room.
 
@@ -28,7 +38,7 @@ other Floodgate examples:
 | `VITE_FLOODGATE_HTTP_URL` | `http://localhost:3000` |
 | `VITE_FLOODGATE_SOCKET_URL` | Falls back to the HTTP URL |
 | `VITE_FLOODGATE_TENANT_ID` | `fluid` |
-| `VITE_FLOODGATE_TOKEN_MINT_SECRET` | Local development credential |
+| `VITE_FLOODGATE_TOKEN_MINT_SECRET` | `floodgate-example-mint-secret` |
 
 The default mint credential is development-only. Never expose or reuse it in
 production.
@@ -50,6 +60,7 @@ pnpm build:vite
 pnpm lint
 pnpm check:format
 
-# Starts Floodgate and verifies two-client Presence synchronization:
-just test-floodgate-presence-sync
+# From the repository root: starts Floodgate and verifies two-client
+# Presence synchronization:
+just test-presence
 ```

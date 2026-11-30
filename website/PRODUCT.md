@@ -60,8 +60,8 @@ tenants, each with two rotating JWT secret slots.
 - Confirmed capabilities (source: `README.md`):
   dual-mode wire protocols; server-backed presence (`presence_v1`) on both
   endpoints; git-like blob/tree/commit/ref storage; multi-tenancy with
-  secret rotation; admin UI (shared Lustre SPA) with GitHub OAuth; per-tenant
-  storage backends (`shelf`/DETS, `ets`, or `memory`); configurable
+  secret rotation; admin UI (Lustre SPA) with GitHub OAuth; one storage backend
+  per node (`shelf`/DETS or `memory`); configurable
   connection/rate/frame limits; `/health` readiness probe.
 - Built from sibling Gleam libraries (`spillway`, `beryl`,
   `signet`, `silt`, `windsock`) rather than implementing the protocol itself

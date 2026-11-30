@@ -50,7 +50,8 @@ const groups: ConfigGroup[] = [
 		vars: [
 			{ name: "FLOODGATE_ADMIN_SESSION_TTL_SECONDS", def: "604800", desc: "Admin browser session lifetime" },
 			{ name: "FLOODGATE_ADMIN_STATIC_DIR", def: "priv/static/admin", desc: "Built Lustre admin UI directory" },
-			{ name: "FLOODGATE_ADMIN_KEY", def: "(unset)", desc: "Bearer key for the tenant management API. Unset disables that API entirely" },
+			{ name: "FLOODGATE_ADMIN_KEY", def: "(unset)", desc: "Bearer key for the tenant management API. Unset disables key access; admin sessions still work" },
+			{ name: "FLOODGATE_ADMIN_LOCAL_BYPASS", def: "(unset)", desc: "Development only. Set to true to skip admin sign-in. Use only when Floodgate is reachable exclusively through loopback; the Compose setup sets it" },
 		],
 	},
 	{
@@ -91,7 +92,7 @@ const varId = (v: ConfigVar) => v.id ?? v.name;
 
 <DocsNode
 	slug="configuration"
-	description="Every Floodgate environment variable: core config, storage, and connection limits."
+	description="Every Floodgate environment variable: core configuration, storage, and connection limits."
 >
 	<p>
 		Exactly one variable is required to boot:{" "}
@@ -134,7 +135,10 @@ const varId = (v: ConfigVar) => v.id ?? v.name;
 	</p>
 
 	<p>
-		Set any limit to <code>0</code> to disable it. Defaults are deliberately
+		Set a connection or rate limit to <code>0</code> to disable it.{" "}
+		<code>FLOODGATE_MAX_FRAME_BYTES</code> and{" "}
+		<code>FLOODGATE_HEARTBEAT_TIMEOUT_MS</code> cannot be disabled:{" "}
+		<code>0</code> or an invalid value selects the default. Defaults are deliberately
 		generous: the conformance suites open several concurrent sockets
 		from one address and burst ops during sync tests. The per-IP limit uses
 		the real socket peer address and deliberately ignores{" "}

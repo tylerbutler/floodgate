@@ -120,7 +120,7 @@ describe.skipIf(!isLive)(
 		beforeAll(async () => {
 			if (!(await isFloodgateReachable())) {
 				throw new Error(
-					`Floodgate server is not reachable at ${HTTP_URL}. Run just floodgate-server.`,
+					`Floodgate server is not reachable at ${HTTP_URL}. Start it with: FLOODGATE_TOKEN_MINT_SECRET=floodgate-example-mint-secret just run`,
 				);
 			}
 			const config = {

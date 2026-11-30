@@ -481,9 +481,8 @@ fn rest(
     http.Post, ["api", "tenants", tenant, "token-mint"] ->
       token_mint_response(config, req, tenant)
     // Tenant management API: the minimum surface the Lustre admin UI needs
-    // (`admin/src/floodgate_admin/api.gleam`), gated by
-    // FLOODGATE_ADMIN_KEY rather than the session auth levee uses — see
-    // `authorize_admin`.
+    // (`admin/src/floodgate_admin/api.gleam`), gated by an admin session or
+    // FLOODGATE_ADMIN_KEY — see `authorize_admin`.
     http.Get, ["api", "tenants"] ->
       case authorize_admin(req, config) {
         Error(_) -> admin_unauthorized()

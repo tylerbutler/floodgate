@@ -88,7 +88,7 @@ Direction: Operations Status Wall, seed 52f56dfd.
   }
   .row {
     display: grid;
-    grid-template-columns: 12px 86px 1fr;
+    grid-template-columns: 12px 112px 1fr;
     gap: 10px;
     align-items: center;
     padding: 8px 0;
@@ -143,9 +143,9 @@ Direction: Operations Status Wall, seed 52f56dfd.
       <p class="lede">Each document runs in its own supervised process. One server speaks the official Fluid protocol and Phoenix Channels.</p>
       <div class="status">
         <h2>what a crash looks like</h2>
-        <div class="row"><span class="dot"></span><span class="tag">doc:a3f9</span><span>ops sequenced, clients attached</span></div>
-        <div class="row"><span class="dot"></span><span class="tag">sup</span><span>document process exited</span></div>
-        <div class="row"><span class="dot"></span><span class="tag">sup</span><span>state reloaded from storage</span></div>
+        <div class="row"><span class="dot"></span><span class="tag">document:a3f9</span><span>ops sequenced, clients attached</span></div>
+        <div class="row"><span class="dot"></span><span class="tag">supervisor</span><span>document process exited</span></div>
+        <div class="row"><span class="dot"></span><span class="tag">document:a3f9</span><span>new actor, state reloaded from storage</span></div>
         <div class="row"><span class="dot"></span><span class="tag">ok</span><strong>every other document: untouched</strong></div>
       </div>
     </section>

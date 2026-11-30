@@ -20,8 +20,15 @@ Floodgate also supports `@tylerbu/levee-client` through its Phoenix endpoint.
 
 ## Installation
 
-```bash
-pnpm add @tylerbu/floodgate-client
+This repository does not publish the package to npm. Use it from this
+workspace:
+
+```json
+{
+  "dependencies": {
+    "@tylerbu/floodgate-client": "workspace:^"
+  }
+}
 ```
 
 ## High-level API

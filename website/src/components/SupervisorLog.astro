@@ -9,12 +9,15 @@ const { label, id } = Astro.props;
 
 // One source of truth for the crash story: the homepage and /architecture
 // render the same lines, so the site's central claim cannot drift.
+// Keep it true to session.gleam: document actors are Temporary children of a
+// factory supervisor, so nothing restarts them; the next request starts a new
+// actor that rebuilds its state from storage, and clients rejoin.
 const lines = [
-	{ tag: "doc:a3f9", text: "ops sequenced, clients attached" },
-	{ tag: "sup", text: "doc:a3f9 exited: badarg" },
-	{ tag: "sup", text: "doc:a3f9 restarted, state reloaded from storage" },
-	{ tag: "doc:a3f9", text: "client resumed at the same sequence number" },
-	{ tag: "ok", text: "every other document session: untouched", ok: true },
+	{ tag: "document:a3f9", text: "ops sequenced, clients attached" },
+	{ tag: "supervisor", text: "document:a3f9 actor exited: badarg" },
+	{ tag: "document:a3f9", text: "next request starts a new actor, state reloaded from storage" },
+	{ tag: "document:a3f9", text: "clients rejoin, sequencing continues from the last stored op" },
+	{ tag: "ok", text: "every other document: untouched", ok: true },
 ];
 ---
 
@@ -32,7 +35,8 @@ const lines = [
 	))}
 </ul>
 <p class="note">
-	Illustrative supervisor output, not a benchmark — <code>one_for_one</code>{" "}
-	is the restart strategy Floodgate configures, and reloading from storage is
-	what a restarted session does.
+	Illustrative output, not a benchmark. The supervisor does not restart a
+	crashed document actor. The next request for that document starts a new
+	one, which rebuilds its state from stored ops and summaries. Clients that
+	were connected to that document must rejoin.
 </p>

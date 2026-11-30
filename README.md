@@ -14,9 +14,12 @@ same document.
 
 The Phoenix endpoint is wire-compatible with the Levee Elixir server's
 `DocumentChannel`, which makes Floodgate a drop-in replacement for it. See
-[ADR-008](../../docs/adr/008-floodgate-phoenix-endpoint.md) for the dual-mode
-design and [ADR-009](../../docs/adr/009-floodgate-standalone-repo.md) for the
+[ADR-008](docs/adr/008-floodgate-phoenix-endpoint.md) for the dual-mode
+design and [ADR-009](docs/adr/009-floodgate-standalone-repo.md) for the
 verified parity surface and the known gaps.
+
+The packages in `client/` are for development, examples, and compatibility
+tests. This repository does not publish them to npm.
 
 ## Running
 
@@ -89,67 +92,7 @@ docker pull ghcr.io/tylerbutler/floodgate@sha256:<digest>
 Replace `<digest>` with the digest value. Use the same digest reference in
 `docker run` or your deployment configuration.
 
-### Publishing a server release
-
-Record server changes as Trellis fragments:
-
-```sh
-trellis changelog new --package floodgate --kind Fixed --body "Describe the fix"
-trellis version plan
-trellis changelog check --base origin/main
-```
-
-Commit a fragment for user-facing changes, including admin changes. Skip
-fragments for documentation and development-only changes. CI runs the native
-check with advisory coverage (`strictness = "warn"`); invalid fragments still
-fail. Use `Fixed` for a patch or `Added`/`Changed` for a minor version bump.
-
-Mise installs the Gleam, Erlang, Rebar3, and Trellis versions from `mise.toml`
-for local development and Gleam CI jobs. Release tagging installs only Trellis;
-the shared coordinator receives that same Trellis pin through Mise.
-After a push to `main`, the **Server Release** workflow uses the shared
-`tylerbutler/actions` Trellis coordinator to create or update
-`release/server-next`. Trellis keeps pending release versions, skips unchanged
-preparations, updates the root version, and generates `CHANGELOG.md` plus the
-version archive under `.changes/floodgate/`.
-
-Review the version and notes, wait for CI, then merge the release PR. The
-coordinator selects that merge commit for an App-authenticated tag push and a
-GitHub Release with the changelog notes. Git tags use exact stable versions
-(`vX.Y.Z`) plus moving major (`vX`) and minor (`vX.Y`) aliases. For example,
-Trellis tags `0.2.0` as `v0.2.0` and updates `v0` and `v0.2` to that commit.
-CI ignores alias pushes and builds the exact tagged commit, runs the required
-checks, then publishes the full-version, minor-series, and `latest` image tags.
-Server releases must use stable versions; Docker CI rejects prerelease tags.
-Let Trellis manage aliases; do not move exact Git tags or full-version image tags.
-
-Configure `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as repository secrets.
-Install the App on this repository with Contents, Pull requests, and Commit
-statuses read/write permissions. Its token lets release PRs and pushed tags
-trigger CI. Protect `main` with reviews and required checks, and restrict writes
-to `release/server-next` and access to manual release dispatches.
-
-Use the **Server Release** manual trigger on `main` to retry preparation.
-For a failed tag or GitHub Release, rerun **all jobs of the original merged-PR
-workflow run**. The coordinator records `trellis/release` status on the merge
-commit and blocks new preparation until completion. Trellis reconciles partial
-tags and releases on retry; completed retries skip tagging. Docker publication
-has its own CI run: retry that tag's CI run if image publication fails.
-
-Trellis manages the server as a `git_only` package, with no Hex publication.
-The admin UI has the `workspace` lifecycle and ships with the server, without
-a separate version bump, tag, or release. This repository has no client
-release or npm publishing pipeline. The client packages remain in the workspace
-for development, examples, and compatibility tests. Applications can use
-`@tylerbu/levee-client` with Floodgate's Phoenix endpoint.
-
-**One-time registry setup:** GHCR creates new packages as private, even for a
-public source repository. After the first successful `main` publication, open
-the `floodgate` package settings under the `tylerbutler` account and change its
-visibility to **public**. Confirm that the image can be pulled without registry
-credentials. If the package already exists but is not linked to this repository,
-connect it and grant this repository Actions access before publishing. CI uses
-`GITHUB_TOKEN`; no separate registry publishing secret is needed.
+To publish a server release, see [RELEASING.md](RELEASING.md).
 
 ## Configuration
 
@@ -165,8 +108,8 @@ connect it and grant this repository Actions access before publishing. CI uses
 | `FLOODGATE_ADMIN_GITHUB_USERS` | *(unset)* | Comma-separated GitHub usernames permitted to become admins. Unset denies OAuth login |
 | `FLOODGATE_ADMIN_SESSION_TTL_SECONDS` | `604800` | Admin browser session lifetime |
 | `FLOODGATE_ADMIN_STATIC_DIR` | `priv/static/admin` | Built Lustre admin UI directory |
-| `FLOODGATE_ADMIN_LOCAL_BYPASS` | *(unset)* | Development-only browser auth bypass. Enable only when Floodgate is reachable exclusively through loopback. |
-| `FLOODGATE_ADMIN_KEY` | *(unset)* | Bearer key for the tenant management API (see Multi-tenancy). Unset disables that API entirely |
+| `FLOODGATE_ADMIN_LOCAL_BYPASS` | *(unset)* | Development-only browser auth bypass. Set to `true` to enable. Enable only when Floodgate is reachable exclusively through loopback. The Dockerfile's `local` target, which Compose uses, sets it. |
+| `FLOODGATE_ADMIN_KEY` | *(unset)* | Bearer key for the tenant management API (see Multi-tenancy). Unset disables key access; admin sessions still work |
 | `FLOODGATE_TOKEN_MINT_SECRET` | *(unset)* | Enables the token-mint endpoint |
 | `FLOODGATE_TOKEN_MINT_USER_ID` | `floodgate-token-mint` | User id in minted tokens |
 | `FLOODGATE_TOKEN_MINT_USER_NAME` | `Floodgate Token Mint` | User name in minted tokens |
@@ -193,7 +136,9 @@ another origin.
 | `FLOODGATE_JOIN_RATE` / `_BURST` | `100` / `200` | Per-socket joins per second |
 | `FLOODGATE_HEARTBEAT_TIMEOUT_MS` | `60000` | Server-side staleness window. A socket that sends no heartbeat within it is evicted *and* closed, so its stale reference sequence number stops pinning the document's minimum. Must be at least 2 — beryl derives its check interval as half this. |
 
-Set any limit to `0` to disable it. Defaults are deliberately generous — the conformance
+Set a connection or rate limit to `0` to disable it. `FLOODGATE_MAX_FRAME_BYTES` and
+`FLOODGATE_HEARTBEAT_TIMEOUT_MS` cannot be disabled: `0` or an invalid value selects the
+default. Defaults are deliberately generous — the conformance
 suites open several concurrent sockets from one address and burst ops during sync tests —
 so they bound abuse without shaping normal collaboration. The per-IP limit uses the real
 socket peer address and deliberately ignores `X-Forwarded-For`, which a client can set
@@ -324,13 +269,13 @@ the same OS process.
 
 ```
 GET    /health                             Readiness probe — {"status":"ok"}
-GET    /admin/*                            Shared Lustre admin SPA
+GET    /admin/*                            Lustre admin SPA
 GET    /auth/github                       Begin GitHub OAuth
 GET    /auth/github/callback              Complete GitHub OAuth
-GET    /api/auth/config                   UI auth capabilities
-GET    /api/auth/me                       Current cookie/bearer admin
+GET    /api/auth/config                   Admin UI authentication capabilities
+GET    /api/auth/me                       Current admin, from a session cookie or bearer token
 POST   /api/auth/logout                   End the admin session
-POST   /api/tenants/:tenant/token-mint     Mint a document token (dev/integration)
+POST   /api/tenants/:tenant/token-mint     Mint a document token (development and integration)
 GET    /api/tenants                        List tenants (admin session or key)
 POST   /api/tenants                        Create a tenant (admin session or key)
 GET    /api/tenants/:id                    Show a tenant with its secrets (admin session or key)
@@ -396,8 +341,9 @@ own staged commit, but it cannot read another document's distinct commit.
 
 ## Development
 
-Install the tools from `mise.toml` with `mise install`. Keep Just for top-level
-coordination across Gleam, the npm client, the website, and Docker. The Gleam
+Install the tools from `mise.toml` with `mise install`. The client workspace and
+the website also need Node.js and pnpm. Just coordinates the top-level tasks
+across Gleam, the npm client, the website, and Docker. The Gleam
 recipes delegate to Trellis, which reads workspace configuration from the root
 `gleam.toml` and uses each package's target (Erlang for the server, JavaScript
 for the admin UI).
@@ -407,14 +353,11 @@ just build
 just test
 just format
 just run
-just test-fluid-canonical ../FluidFramework
 ```
 
 For Gleam-only work, use `trellis run check`, `trellis run test`, or
 `trellis run format --check`. Add `floodgate` or `floodgate_admin` to select one
 package. Run `trellis doctor` to check workspace and changelog configuration.
-No server changelog history existed before this setup; Trellis creates the
-version sections on release.
 
 The persistent summary case starts its own Shelf-backed server, publishes two
 versions, restarts the process with the same data directory, reads both
@@ -430,12 +373,19 @@ FLOODGATE_ROUTERLICIOUS_COMPAT=1 pnpm --dir client exec vitest run \
 The Fluid canonical gate installs a filtered upstream Fluid workspace, builds
 `@fluid-private/test-end-to-end-tests`, and runs Fluid's unmodified real-service
 suite with its custom Routerlicious endpoint configured for a local,
-memory-backed Floodgate instance.
+memory-backed Floodgate instance. CI runs it on pull requests and on pushes
+to `main`.
+
+Each of these integration recipes starts its own memory-backed server:
 
 ```sh
-just test-floodgate-dual-mode          # both wire protocols, one process
-just test-levee-suite-vs-floodgate     # Levee's own suites, repointed at Floodgate
+just test-fluid-canonical ../FluidFramework  # Fluid's end-to-end suite
+just test-dual-mode    # Routerlicious and Phoenix conformance, one process
+just test-example      # example app integration; also test-todo, test-presence
 ```
+
+`just test-routerlicious` runs only the Routerlicious conformance suite against
+a server that is already running on port 3000.
 
 ## Architecture
 
@@ -447,7 +397,7 @@ protocol itself:
 | [`spillway`](https://github.com/tylerbutler/spillway) | Fluid protocol: message types, sequencing, validation, signals, nacks |
 | [`beryl`](https://github.com/tylerbutler/beryl) | Supervised per-socket runtime, channel routing, pubsub, presence, Phoenix framing |
 | [`windsock`](https://github.com/tylerbutler/windsock) | Engine.IO/Socket.IO framing primitives |
-| [`signet`](https://github.com/tylerbutler/signet) | JWT scopes and Fluid token handling |
+| [`signet`](https://github.com/tylerbutler/signet) | JWT signing, verification, and Fluid token scopes |
 | [`silt`](https://github.com/tylerbutler/silt) | Git object model for the Historian storage surface |
 | [`shelf`](https://hex.pm/packages/shelf) | DETS-backed persistent storage |
 | [`mist`](https://hex.pm/packages/mist) | HTTP/WebSocket server |

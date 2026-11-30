@@ -10,7 +10,7 @@ import Terminal from "../layouts/Terminal.astro";
 	<p class="prompt">open <span data-404-path>this path</span></p>
 	<ul class="log" aria-label="Error output">
 		<li style="--i:0">
-			<span class="log__tag">[err]</span> open: no such file or directory
+			<span class="log__tag">[error]</span> open: no such file or directory
 		</li>
 		<li style="--i:1">
 			<span class="log__tag">[hint]</span> the node may have moved, or the
@@ -20,24 +20,24 @@ import Terminal from "../layouts/Terminal.astro";
 
 	<h1 class="page-title">not found</h1>
 	<p>
-		Nothing lives at this path. If you followed a shared link to a config
-		variable or route, the entry it pointed at is still in the reference —
+		Nothing lives at this path. If you followed a shared link to a
+		configuration variable or route, the entry it pointed at is still in the reference —
 		open the relevant docs section and filter for it.
 	</p>
 
 	<ul class="log log--static" aria-label="Where to go instead">
 		<li>
-			<span class="log__tag">[dir]</span>{" "}
+			<span class="log__tag">[directory]</span>{" "}
 			<a href="/docs/getting-started">getting started</a>
 			<span class="note"> — run Floodgate with Docker Compose in three steps</span>
 		</li>
 		<li>
-			<span class="log__tag">[dir]</span>{" "}
+			<span class="log__tag">[directory]</span>{" "}
 			<a href="/architecture">architecture</a>
 			<span class="note"> — how the process is composed</span>
 		</li>
 		<li>
-			<span class="log__tag">[dir]</span>{" "}
+			<span class="log__tag">[directory]</span>{" "}
 			<a href="/">home</a>
 			<span class="note"> — the top of the site</span>
 		</li>

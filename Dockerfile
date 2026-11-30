@@ -41,7 +41,7 @@ COPY test test
 # dependency, plus an entrypoint script. No Gleam toolchain needed at runtime.
 RUN gleam export erlang-shipment
 
-# Build the shared Lustre admin UI with Gleam's JavaScript target. This stage
+# Build the Lustre admin UI with Gleam's JavaScript target. This stage
 # uses no Elixir, Mix, Node.js, or frontend framework toolchain.
 WORKDIR /build/admin
 COPY admin/gleam.toml admin/manifest.toml ./

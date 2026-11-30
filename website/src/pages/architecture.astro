@@ -5,9 +5,9 @@ import { routeExcerpt } from "../data/routes";
 
 const composedFrom = [
 	{ name: "spillway", role: "Fluid protocol: message types, sequencing, validation, signals, nacks" },
-	{ name: "beryl", role: "supervised socket runtime, channel routing, pubsub, and presence" },
-	{ name: "signet", role: "JWT signing and verification" },
-	{ name: "silt", role: "Git object encoding and decoding" },
+	{ name: "beryl", role: "supervised per-socket runtime, channel routing, publish/subscribe, presence, and Phoenix framing" },
+	{ name: "signet", role: "JWT signing, verification, and Fluid token scopes" },
+	{ name: "silt", role: "Git object model for the Historian storage surface" },
 	{ name: "windsock", role: "Engine.IO and Socket.IO framing primitives" },
 ];
 
@@ -24,79 +24,84 @@ const composedFrom = [
 
 	<SupervisorLog label="how a document survives a crash" id="crash" />
 	<p>
-		Each document session is its own BEAM process, supervised with a{" "}
-		<code>one_for_one</code> restart strategy. If a session process crashes,
-		it restarts and reloads its state from storage — the rest of the node,
-		including every other document's session, is unaffected. The isolation
+		Each document has its own actor process, started on demand by a
+		factory supervisor. If a document actor crashes, the supervisor does
+		not restart it. The next request for that document starts a new actor,
+		which rebuilds its sequence state from stored ops and summaries.
+		Clients that were connected to that document rejoin. The rest of the
+		node, including every other document, is unaffected. The isolation
 		comes from the runtime, not from Floodgate code; the sequencing and
-		validation logic on top of it is written in Gleam, so a whole class of
-		protocol bugs is caught by the compiler before the process ever starts.
+		validation logic on top of it is written in Gleam, so the compiler
+		catches a whole class of protocol bugs before the process ever starts.
 	</p>
 
-	<h2 class="rule-label" id="process-tree">the process tree</h2>
+	<h2 class="rule-label" id="process-tree">the supervision tree</h2>
 	<p class="prompt">pstree floodgate</p>
-	<ul class="log process-tree" data-reveal aria-label="Process tree">
+	<ul class="log process-tree" data-reveal aria-label="Supervision tree">
 		<li>
 			<div class="process-tree__row">
 				<strong>floodgate</strong>
+				<span>root supervisor, one_for_one</span>
 			</div>
 			<ul>
 				<li>
 					<div class="process-tree__row">
-						<strong>socketio_transport</strong>
-						<span>official Fluid/Routerlicious wire format</span>
+						<strong>storage</strong>
+						<span>one backend for the node: shelf (DETS, default, one file per document) or memory (ephemeral, for tests)</span>
 					</div>
 				</li>
 				<li>
 					<div class="process-tree__row">
-						<strong>phx_transport</strong>
-						<span>Phoenix Channels wire format (levee-driver compatible)</span>
+						<strong>presence</strong>
+						<span>beryl's presence registry</span>
 					</div>
 				</li>
 				<li>
 					<div class="process-tree__row">
 						<strong>beryl</strong>
-						<span>supervised socket actors, channel routing, pubsub, presence</span>
+						<span>socket runtime: channel routing, publish/subscribe</span>
 					</div>
 					<ul>
 						<li>
 							<div class="process-tree__row">
-								<strong>document_channel</strong>
-								<span>auth, sequencing, signals, summaries</span>
+								<strong>socket actor</strong>
+								<span>one per connection; runs document_channel: authentication, joins, ops, signals</span>
 							</div>
 						</li>
 					</ul>
 				</li>
 				<li>
 					<div class="process-tree__row">
-						<strong>storage</strong>
-						<span>per-tenant backend</span>
+						<strong>session</strong>
+						<span>rest_for_one: registry owner, then document factory</span>
 					</div>
 					<ul>
 						<li>
 							<div class="process-tree__row">
-								<strong>shelf (dets)</strong>
-								<span>default — persistent, one file per document</span>
+								<strong>registry owner</strong>
+								<span>maps each document to its actor</span>
 							</div>
 						</li>
 						<li>
 							<div class="process-tree__row">
-								<strong>ets</strong>
-								<span>in-memory, process-local</span>
+								<strong>document factory</strong>
+								<span>starts document actors on demand</span>
 							</div>
-						</li>
-						<li>
-							<div class="process-tree__row">
-								<strong>memory</strong>
-								<span>ephemeral, used by tests</span>
-							</div>
+							<ul>
+								<li>
+									<div class="process-tree__row">
+										<strong>document actor</strong>
+										<span>one per document: sequencing, summaries; not restarted after a crash</span>
+									</div>
+								</li>
+							</ul>
 						</li>
 					</ul>
 				</li>
 				<li>
 					<div class="process-tree__row">
-						<strong>spillway</strong>
-						<span>protocol: message types, sequencing, validation</span>
+						<strong>presence_worker</strong>
+						<span>presence commands and frames</span>
 					</div>
 				</li>
 			</ul>
@@ -115,7 +120,7 @@ const composedFrom = [
 	<ul class="log" data-reveal aria-label="Sibling libraries">
 		{composedFrom.map((lib, i) => (
 			<li style={`--i:${i}`}>
-				<span class="log__tag">[lib]</span>{" "}
+				<span class="log__tag">[library]</span>{" "}
 				<strong><a href={`https://${lib.name}.tylerbutler.com`} rel="noopener external">{lib.name}</a></strong>
 				<span class="note"> — {lib.role}</span>
 			</li>
@@ -124,12 +129,13 @@ const composedFrom = [
 
 	<h2 class="rule-label" id="protocols">dual-mode, one process</h2>
 	<p>
-		<code>socketio_transport</code> and <code>phx_transport</code> are two
-		wire-format adapters in front of the same <code>beryl</code> socket runtime,
-		session state, and storage. A Fluid client on <code>/socket.io/</code>{" "}
-		and a Phoenix Channels client on <code>/socket/websocket</code> can
-		collaborate on the same document at the same time; neither transport
-		knows the other exists.
+		Two wire-format adapters sit in front of the same <code>beryl</code>{" "}
+		socket runtime: <code>socketio_transport</code> serves{" "}
+		<code>/socket.io/</code>, and <code>beryl_mist</code> upgrades{" "}
+		<code>/socket/websocket</code> to Phoenix Channels framing. Both feed the
+		same document actors and storage, so a Fluid client and a Phoenix
+		Channels client can collaborate on the same document at the same time;
+		neither transport knows the other exists.
 	</p>
 
 	<h2 class="rule-label" id="http">http surface (excerpt)</h2>
@@ -157,7 +163,7 @@ const composedFrom = [
 		<h2>System map</h2>
 		<nav>
 			<a href="#crash"><span class="rail-signal rail-signal--red"></span>Recovery trace</a>
-			<a href="#process-tree"><span class="rail-signal rail-signal--blue"></span>Process tree</a>
+			<a href="#process-tree"><span class="rail-signal rail-signal--blue"></span>Supervision tree</a>
 			<a href="#libraries"><span class="rail-signal rail-signal--yellow"></span>Libraries</a>
 			<a href="#protocols"><span class="rail-signal rail-signal--green"></span>Protocols</a>
 			<a href="#http"><span class="rail-signal rail-signal--blue"></span>HTTP surface</a>
