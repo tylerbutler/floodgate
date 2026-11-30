@@ -1,7 +1,7 @@
 {
   "name": "gleam",
   "description": "Gleam development skills and agents: conventions review, generated reference docs, Erlang implementation, and BEAM VM/OTP review",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Tyler Butler"
   },

@@ -5,6 +5,10 @@
   },
   "plugins": [
     {
+      "name": "fp",
+      "source": "./fp"
+    },
+    {
       "name": "gleam",
       "source": "./gleam"
     }

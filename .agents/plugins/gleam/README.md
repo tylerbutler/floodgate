@@ -1,6 +1,7 @@
 # Gleam Plugin
 
-Gleam-specific development skills and agents.
+Gleam-specific development skills and agents. For API design and review, install
+the optional [FP plugin](../fp/README.md) separately.
 
 ## Skills
 

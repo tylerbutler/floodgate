@@ -1,23 +1,42 @@
 lockfile_version: '4'
-generated_at: '2026-11-30T02:40:39.174254+00:00'
+generated_at: '2026-11-30T04:51:31.864350+00:00'
 apm_version: 0.39.1
 manifest_targets:
 - claude
 - copilot
 dependencies:
 - repo_url: tylerbutler/agent-marketplace
+  name: fp
+  host: github.com
+  resolved_commit: 8f004cc99a65a1f846c830d1c5a9e27ca2bdf08c
+  version: 0.1.0
+  virtual_path: plugins/fp
+  is_virtual: true
+  package_type: marketplace_plugin
+  content_hash: sha256:35860f5ccf62e953e557e0186cb74906cc70d3b1ebc4f17f37d0aec43f8a1438
+  native_plugin:
+    name: fp
+    root: .agents/plugins/fp
+    fingerprint: sha256:bb6dc49251f5e9398158b299b55e577eb248d91b4c744827fcf50ef9f79da0bc
+    marketplace:
+      name: apm-p-f91104af
+      path: ./.agents/plugins
+  native_declared:
+  - claude
+  - copilot
+- repo_url: tylerbutler/agent-marketplace
   name: gleam
   host: github.com
-  resolved_commit: b79ccb72e09ff38a142527568751342ac6233e15
-  version: 0.1.0
+  resolved_commit: 8f004cc99a65a1f846c830d1c5a9e27ca2bdf08c
+  version: 0.1.1
   virtual_path: plugins/gleam
   is_virtual: true
   package_type: marketplace_plugin
-  content_hash: sha256:6accb162bc40376886f38a9d483cf2951831187a4347844bdb07d10562fdc81e
+  content_hash: sha256:7b45a39a6351ed2e9b20292a2b5d12acaf9008b956294c0ec65a332b2a7264fe
   native_plugin:
     name: gleam
     root: .agents/plugins/gleam
-    fingerprint: sha256:9be6f9ff722a44268fb65c6cac1e6706b22154a6a175c2b0299850b7b281db75
+    fingerprint: sha256:7c48e1e9ef30c0426e7c3a37ff5fefd2ff9e3fee743a2c0569bb34b7c8201f36
     marketplace:
       name: apm-p-f91104af
       path: ./.agents/plugins
@@ -339,7 +358,7 @@ dependencies:
   materialization_repo_url: JuliusBrussee/caveman
   name: caveman-commit
   host: github.com
-  resolved_commit: 926d5a934e6356ae12a39db161f6005e1be5e0d6
+  resolved_commit: 35c0b3066f039a5e49f07faec2585270da15e37f
   version: unknown
   virtual_path: skills/caveman-commit
   is_virtual: true
