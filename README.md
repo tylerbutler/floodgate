@@ -313,13 +313,16 @@ Socket.IO or Phoenix with these fields:
 A document's initial summary already counts as a published head. A stale
 proposal receives a sequenced `summaryNack`; retry against the accepted head.
 
-The document actor writes the summary objects, proposal, response, summary
-pointer, and head ref in that order. It replies with normal publication success
-after the ref write. The pointer stores the proposal sequence number, not the
-acknowledgement sequence number. After an interrupted publication, the actor
-can recover a durable server `summaryAck` from the complete op log and finish
-the pointer/ref writes without adding another proposal or response. An
-authorized history or own-head read triggers recovery before any socket opens.
+The document actor writes the summary objects, proposal, response, and summary
+pointer in that order. It replies with normal publication success after the
+pointer write. The pointer stores the proposal sequence number, not the
+acknowledgement sequence number. Floodgate does not store
+`refs/heads/<document-id>`; every read derives that ref from the pointer. After
+an interrupted publication, the actor finds the newest server `summaryAck` in
+the op log whose commit exists, and finishes the pointer write without adding
+another proposal or response. An authorized history or own-head read triggers
+recovery before any socket opens. See
+[ADR-011](docs/adr/011-derived-summary-heads.md).
 
 Use `GET /repos/:tenant/commits?sha=<document-id>&count=<positive-count>` for
 newest-first, first-parent history. Use a published commit SHA as `sha` to read
@@ -327,17 +330,17 @@ from an older version. The default count is one. The official storage service
 supports `getVersions`, `getSnapshotTree`, and `readBlob`; loading an older
 snapshot does not change the live head.
 
-Commits belong to documents. Blobs and trees remain tenant-shared so driver
-upload caches can reuse them. Recovery copies legacy tenant commits into the
-document namespace only when a stored pointer or valid server acknowledgement
-establishes publication. A request SHA or a ref cannot establish ownership.
+Commits belong to documents. Blobs and trees are tenant-shared so driver
+upload caches can reuse them. A commit outside the document's namespace never
+becomes part of its history.
 
 Own documents without a summary return `[]`. Foreign or unpublished history
 IDs return 404; malformed history parameters return 400. Damaged known
-publication objects and failed recovery/ref writes return 503. Clients cannot
-POST or PATCH reserved document-head refs (403). Ref lists omit foreign
-document heads but retain unrelated generic refs. Raw commit GET can read an
-own staged commit, but it cannot read another document's distinct commit.
+publication objects and failed recovery writes return 503. Clients cannot
+POST or PATCH reserved document-head refs (403). Ref lists include the caller's
+own head, omit foreign document heads, and keep unrelated generic refs. Raw
+commit GET can read an own staged commit, but it cannot read another
+document's distinct commit.
 
 ## Development
 

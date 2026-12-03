@@ -994,7 +994,7 @@ pub fn summary_proposals_validate_published_head_and_tree_kind_test() -> Nil {
           "first" | "child" | "child_without_mode" -> {
             response_type |> should.equal("summaryAck")
             let assert Ok(#(sha, 2)) = session.summary(document_session, topic)
-            let assert Ok(body) = git.fetch(storage, topic, sha)
+            let assert Ok(body) = git.fetch_commit(storage, topic, sha)
             let assert Ok(commit) = object.decode_commit(body)
             commit.parents
             |> should.equal(case head {
@@ -1087,10 +1087,10 @@ pub fn competing_summaries_publish_only_one_child_then_retry_test() -> Nil {
   )
   let assert Ok(_) = collect_until(second, "\"summaryAck\"")
   let assert Ok(#(b, _)) = session.summary(document_session, topic)
-  let assert Ok(body_b) = git.fetch(storage, topic, b)
+  let assert Ok(body_b) = git.fetch_commit(storage, topic, b)
   let assert Ok(commit_b) = object.decode_commit(body_b)
   commit_b.parents |> should.equal([a])
-  let assert Ok(body_a) = git.fetch(storage, topic, a)
+  let assert Ok(body_a) = git.fetch_commit(storage, topic, a)
   let assert Ok(commit_a) = object.decode_commit(body_a)
   commit_a.parents |> should.equal([head])
 }

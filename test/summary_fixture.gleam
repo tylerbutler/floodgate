@@ -129,10 +129,6 @@ pub fn proposal(
 
 pub fn ack(proposal_sequence_number: Int, commit_sha: String) -> String {
   session_logic.build_summary_ack(commit_sha, proposal_sequence_number, 0, 0)
-  |> list.map(fn(field) {
-    #(field.0, document_channel.dynamic_to_json(field.1))
-  })
-  |> json.object
   |> json.to_string
 }
 

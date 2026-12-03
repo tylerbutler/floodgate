@@ -66,15 +66,14 @@ pub fn persists_whole_summary_as_historian_graph_test() -> Nil {
       body,
       1_700_000_000,
     )
-  // `persist` writes objects only. The ref pointing at this commit is published
-  // by the caller once the session's summary pointer is committed, so a crash
-  // can only leave it lagging rather than pointing at a summary the session
-  // never accepted.
+  // `persist` writes objects only. The document actor writes the summary
+  // pointer, and `refs/heads/<document>` is derived from that pointer, so no
+  // ref is ever stored for this commit.
   git.get_ref(storage, tenant, git.summary_ref(document_id))
   |> should.equal(Error(store.NotFound))
 
   let assert Ok(commit_body) =
-    git.fetch(storage, store.topic(tenant, document_id), commit_sha)
+    git.fetch_commit(storage, store.topic(tenant, document_id), commit_sha)
   let assert Ok(commit_response) =
     git.commit_details_response(
       "http://localhost",
@@ -147,10 +146,9 @@ pub fn persists_fluid_summary_tree_shape_test() -> Nil {
       body,
       1_700_000_000,
     )
-  // `persist` writes objects only. The ref pointing at this commit is published
-  // by the caller once the session's summary pointer is committed, so a crash
-  // can only leave it lagging rather than pointing at a summary the session
-  // never accepted.
+  // `persist` writes objects only. The document actor writes the summary
+  // pointer, and `refs/heads/<document>` is derived from that pointer, so no
+  // ref is ever stored for this commit.
   git.get_ref(storage, tenant, git.summary_ref(document_id))
   |> should.equal(Error(store.NotFound))
 }

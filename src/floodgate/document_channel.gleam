@@ -29,9 +29,9 @@ import gleam/string
 import gleam/time/timestamp
 import signet/types.{type TokenClaims}
 import silt/object
-import spillway/connect_document
 import spillway/session_logic
 import spillway/signals
+import spillway/summary.{type SummarizeContents}
 
 pub type DocumentAssigns {
   DocumentAssigns(
@@ -75,15 +75,6 @@ type SubmittedOp {
     server_metadata: option.Option(Dynamic),
     traces: option.Option(Dynamic),
     compression: option.Option(Dynamic),
-  )
-}
-
-type SummarizeContents {
-  SummarizeContents(
-    handle: String,
-    message: String,
-    parents: List(String),
-    head: String,
   )
 }
 
@@ -832,12 +823,7 @@ fn authorize_topic_token(
           {
             Error(_) -> Error(unauthorized(401, "Invalid or expired token"))
             Ok(claims) ->
-              case
-                list.contains(
-                  types.scopes_to_strings(claims.scopes),
-                  connect_document.read_scope(),
-                )
-              {
+              case list.contains(claims.scopes, types.DocRead) {
                 False ->
                   Error(unauthorized(403, "Token lacks document read scope"))
                 True -> Ok(claims)
@@ -859,24 +845,10 @@ fn authorize(
   payload: Dynamic,
 ) -> Result(TokenClaims, ConnectError) {
   use claims <- result.try(authorize_topic_token(storage, topic, payload))
-  case decode.run(payload, decode.dict(decode.string, decode.dynamic)) {
-    Error(_) ->
-      Error(ConnectError(
-        reason: "unauthorized",
-        code: 400,
-        message: "Malformed connect_document payload",
-      ))
-    Ok(fields) ->
-      case
-        connect_document.validate_mode_scope(
-          fields,
-          types.scopes_to_strings(claims.scopes),
-        )
-      {
-        Error(_) ->
-          Error(unauthorized(403, "Write mode requires document write scope"))
-        Ok(_) -> Ok(claims)
-      }
+  case connection_mode(payload), list.contains(claims.scopes, types.DocWrite) {
+    session.Write, False ->
+      Error(unauthorized(403, "Write mode requires document write scope"))
+    _, _ -> Ok(claims)
   }
 }
 
@@ -1363,7 +1335,7 @@ fn submit_summary_op(
         }
         let response = case outcome.0 {
           Some(handle) ->
-            summary_ack_json(
+            session_logic.build_summary_ack(
               handle,
               summary_sequence_number,
               minimum_sequence_number,
@@ -1448,29 +1420,19 @@ fn summarize_contents(contents: Dynamic) -> Result(SummarizeContents, String) {
       )
       summarize_contents(parsed)
     }
-    Ok(fields) ->
-      case session_logic.validate_summarize_contents(fields) {
-        Error(reason) -> Error("Invalid summarize op: " <> reason)
-        Ok(Nil) ->
-          case decode.run(contents, summarize_contents_decoder()) {
-            Ok(contents) -> Ok(contents)
-            Error(_) -> Error("Summary contents have invalid field types")
-          }
-      }
+    Ok(_) ->
+      decode.run(contents, summary.summarize_contents_decoder())
+      |> result.map_error(fn(errors) {
+        "Invalid summarize op: "
+        <> list.map(errors, fn(error) { string.join(error.path, ".") })
+        |> string.join(", ")
+      })
   }
-}
-
-fn summarize_contents_decoder() -> decode.Decoder(SummarizeContents) {
-  use handle <- decode.field("handle", decode.string)
-  use message <- decode.field("message", decode.string)
-  use parents <- decode.field("parents", decode.list(decode.string))
-  use head <- decode.field("head", decode.string)
-  decode.success(SummarizeContents(handle, message, parents, head))
 }
 
 /// Store the summary's commit object and return its sha.
 ///
-/// The document actor publishes the pointer and ref after storing the proposal
+/// The document actor publishes the pointer after storing the proposal
 /// and its response.
 fn persist_summary(
   storage: store.Backend,
@@ -1835,7 +1797,7 @@ fn relay_signal(
   document_session: Session,
   registration: Registration,
   assigns: DocumentAssigns,
-  signal: signals.NormalizedSignal,
+  signal: signals.NormalizedSignal(Dynamic),
 ) -> Nil {
   let message_fields = [
     #("clientId", json.string(assigns.client_id)),
@@ -1877,7 +1839,7 @@ fn relay_signal(
 /// Whether a signal names recipients at all. `determine_signal_recipients`
 /// treats all-absent as "broadcast to everyone but the sender", while Fluid
 /// signals are also delivered back to their sender.
-fn targeted(signal: signals.NormalizedSignal) -> Bool {
+fn targeted(signal: signals.NormalizedSignal(Dynamic)) -> Bool {
   option.is_some(signal.targeted_clients)
   || option.is_some(signal.ignored_clients)
   || option.is_some(signal.target_client_id)
@@ -1947,7 +1909,7 @@ fn optional_dynamic_field(
 /// Normalized signals keep their targeting fields, which `relay_signal` honours.
 fn submitted_signals(
   payload: Dynamic,
-) -> Result(List(signals.NormalizedSignal), Nil) {
+) -> Result(List(signals.NormalizedSignal(Dynamic)), Nil) {
   let field = fn(name) {
     use raw <- decode.field(name, decode.dynamic)
     decode.success(raw)
@@ -1961,25 +1923,32 @@ fn submitted_signals(
   }
 }
 
-fn normalize_submitted(raw: Dynamic) -> List(signals.NormalizedSignal) {
+fn normalize_submitted(
+  raw: Dynamic,
+) -> List(signals.NormalizedSignal(Dynamic)) {
   case decode.run(raw, decode.list(decode.dynamic)) {
     Ok(entries) -> list.flat_map(entries, normalize_submitted_entry)
     Error(_) -> normalize_submitted_entry(raw)
   }
 }
 
-fn normalize_submitted_entry(entry: Dynamic) -> List(signals.NormalizedSignal) {
+fn normalize_submitted_entry(
+  entry: Dynamic,
+) -> List(signals.NormalizedSignal(Dynamic)) {
   case decode.run(entry, decode.list(decode.dynamic)) {
     Ok(contents) -> list.map(contents, normalize_submitted_content)
     Error(_) -> [normalize_submitted_content(entry)]
   }
 }
 
-fn normalize_submitted_content(content: Dynamic) -> signals.NormalizedSignal {
-  case decode.run(content, decode.dict(decode.string, decode.dynamic)) {
-    Ok(fields) -> signals.normalize_signal(fields)
+fn normalize_submitted_content(
+  content: Dynamic,
+) -> signals.NormalizedSignal(Dynamic) {
+  case signals.normalize_signal(content, decode.dynamic) {
+    Ok(signal) -> signal
     // A pre-v2 driver's content is an opaque payload — in practice the JSON
     // string the container stringified — and relays exactly as it arrived.
+    // So does any other content that is not a signal message.
     Error(_) ->
       signals.NormalizedSignal(
         content: content,
@@ -2014,22 +1983,6 @@ fn sequenced_op_json(
   |> add_optional_json("serverMetadata", op.server_metadata)
   |> add_optional_json("traces", op.traces)
   |> add_optional_json("compression", op.compression)
-  |> json.object
-}
-
-fn summary_ack_json(
-  handle: String,
-  summary_sequence_number: Int,
-  minimum_sequence_number: Int,
-  timestamp: Int,
-) -> json.Json {
-  session_logic.build_summary_ack(
-    handle,
-    summary_sequence_number,
-    minimum_sequence_number,
-    timestamp,
-  )
-  |> list.map(fn(field) { #(field.0, dynamic_to_json(field.1)) })
   |> json.object
 }
 

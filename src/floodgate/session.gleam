@@ -54,7 +54,6 @@ import gleam/otp/factory_supervisor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
-import gleam/string
 import gleam/time/timestamp
 import spillway/sequencing
 
@@ -896,34 +895,18 @@ pub fn summary(
   store.get_summary(session.storage, topic)
 }
 
-/// Call only after authorization. Unknown documents without refs remain cold.
+/// Call only after authorization. Unknown documents stay cold: this starts an
+/// actor only for a document that storage or the registry already knows.
 pub fn published_summary(
   session: Session,
   topic: String,
 ) -> Result(Option(#(String, Int)), git.PublicationError) {
-  use has_ref <- result.try(case string.split(topic, ":") {
-    ["document", tenant, document_id, ..rest] ->
-      case
-        git.get_ref(
-          session.storage,
-          tenant,
-          git.summary_ref(string.join([document_id, ..rest], ":")),
-        )
-      {
-        Ok(_) -> Ok(True)
-        Error(store.NotFound) -> Ok(False)
-        Error(store.Unavailable) -> Error(git.StorageUnavailable)
-      }
-    _ -> Ok(False)
-  })
   use stored <- result.try(
     document_state.stored_document_exists(session.storage, topic)
     |> result.replace_error(git.StorageUnavailable),
   )
   case
-    stored
-    || has_ref
-    || result.is_ok(document_registry.lookup(registry(session), topic))
+    stored || result.is_ok(document_registry.lookup(registry(session), topic))
   {
     False -> Ok(None)
     True ->
@@ -1141,11 +1124,6 @@ fn recover_document(
     None -> {
       use recovery <- result.try(document_state.recover(storage, topic))
       list.each(recovery.warnings, log_summary_recovery(topic, _))
-      use Nil <- result.try(git.adopt_commits(
-        storage,
-        topic,
-        recovery.commit_bodies,
-      ))
       let #(handle, sequence_number) = recovery.document.summary
       use Nil <- result.try(
         case
@@ -1158,11 +1136,6 @@ fn recover_document(
           False -> Ok(Nil)
         },
       )
-      use Nil <- result.try(reconcile_ref(
-        storage,
-        topic,
-        recovery.document.summary,
-      ))
       Ok(recovery.document)
     }
   }
@@ -1172,24 +1145,6 @@ fn summary_option(summary: #(String, Int)) -> Option(#(String, Int)) {
   case summary.0 {
     "" -> None
     _ -> Some(summary)
-  }
-}
-
-fn reconcile_ref(
-  storage: store.Backend,
-  topic: String,
-  summary: #(String, Int),
-) -> Result(Nil, git.PublicationError) {
-  case string.split(topic, ":") {
-    ["document", tenant, document_id, ..rest] ->
-      git.reconcile_summary_ref(
-        storage,
-        tenant,
-        string.join([document_id, ..rest], ":"),
-        summary_option(summary),
-      )
-      |> result.replace_error(git.StorageUnavailable)
-    _ -> Ok(Nil)
   }
 }
 
@@ -1282,12 +1237,7 @@ fn handle(
 ) -> actor.Next(DocumentState, Message) {
   case message {
     PublishedSummary(reply) -> {
-      let recovered = {
-        use document <- result.try(recover_document(storage, topic, state))
-        use Nil <- result.try(reconcile_ref(storage, topic, document.summary))
-        Ok(document)
-      }
-      case recovered {
+      case recover_document(storage, topic, state) {
         Error(error) -> {
           process.send(reply, Error(error))
           actor.continue(state)
@@ -1343,10 +1293,7 @@ fn handle(
                     #(handle, sequence_number),
                   )
                 }
-                None -> {
-                  let assert Ok(Nil) = reconcile_ref(storage, topic, #("", 0))
-                  #(sequencing.new(), #("", 0))
-                }
+                None -> #(sequencing.new(), #("", 0))
               }
               process.send(reply, Ok(Created))
               cache(
@@ -1584,11 +1531,11 @@ fn handle(
           reference_sequence_number,
         )
       {
-        sequencing.SequenceOk(
+        Ok(sequencing.SequenceAssignment(
           sequence_state,
           sequence_number,
           minimum_sequence_number,
-        ) -> {
+        )) -> {
           // Durable before acked, matching `SubmitMessage`. Replying first let
           // the caller wake and read storage before this write ran.
           persist_op(storage, topic, sequence_number, contents)
@@ -1608,7 +1555,7 @@ fn handle(
             ),
           )
         }
-        sequencing.SequenceError(_) -> {
+        Error(_) -> {
           process.send(reply, Rejected(document.sequence_state.sequence_number))
           actor.continue(state)
         }
@@ -1631,11 +1578,11 @@ fn handle(
           reference_sequence_number,
         )
       {
-        sequencing.SequenceOk(
+        Ok(sequencing.SequenceAssignment(
           sequence_state,
           sequence_number,
           minimum_sequence_number,
-        ) -> {
+        )) -> {
           let message = build(sequence_number, minimum_sequence_number)
           persist_op(storage, topic, sequence_number, message)
           process.send(
@@ -1654,7 +1601,7 @@ fn handle(
             ),
           )
         }
-        sequencing.SequenceError(_) -> {
+        Error(_) -> {
           process.send(
             reply,
             MessageRejected(document.sequence_state.sequence_number),
@@ -1682,11 +1629,11 @@ fn handle(
           reference_sequence_number,
         )
       {
-        sequencing.SequenceOk(
+        Ok(sequencing.SequenceAssignment(
           sequence_state,
           summary_sequence_number,
           minimum_sequence_number,
-        ) -> {
+        )) -> {
           let response_sequence_number = summary_sequence_number + 1
           let sequence_state =
             sequencing.SequenceState(
@@ -1733,7 +1680,7 @@ fn handle(
             ),
           )
         }
-        sequencing.SequenceError(_) -> {
+        Error(_) -> {
           process.send(
             reply,
             SummaryRejected(document.sequence_state.sequence_number),
@@ -1759,11 +1706,11 @@ fn handle(
           reference_sequence_number,
         )
       {
-        sequencing.SequenceOk(
+        Ok(sequencing.SequenceAssignment(
           sequence_state,
           summary_sequence_number,
           minimum_sequence_number,
-        ) -> {
+        )) -> {
           let response_sequence_number = summary_sequence_number + 1
           let sequence_state =
             sequencing.SequenceState(
@@ -1812,7 +1759,7 @@ fn handle(
             ),
           )
         }
-        sequencing.SequenceError(_) -> {
+        Error(_) -> {
           process.send(
             reply,
             SummaryMessagesRejected(document.sequence_state.sequence_number),
@@ -1925,7 +1872,8 @@ fn persist_document(storage: store.Backend, topic: String) -> Nil {
   Nil
 }
 
-/// See `persist_op`.
+/// See `persist_op`. The pointer is the only stored record of the published
+/// head; `refs/heads/<document>` is derived from it on read (ADR-011).
 fn persist_summary(
   storage: store.Backend,
   topic: String,
@@ -1934,19 +1882,7 @@ fn persist_summary(
 ) -> Nil {
   let assert Ok(Nil) =
     store.put_summary(storage, topic, handle, sequence_number)
-  case string.split(topic, ":") {
-    ["document", tenant, document_id, ..rest] -> {
-      let assert Ok(Nil) =
-        git.publish_summary_ref(
-          storage,
-          tenant,
-          string.join([document_id, ..rest], ":"),
-          handle,
-        )
-      Nil
-    }
-    _ -> Nil
-  }
+  Nil
 }
 
 pub fn stored_message_to_json(op: #(Int, String)) -> json.Json {

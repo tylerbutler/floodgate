@@ -6,7 +6,6 @@
 //// persistence and the tenant/store closure. See Levee ADR-006.
 
 import floodgate/store
-import gleam/dict
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -26,71 +25,22 @@ pub type ObjectError {
   ObjectStorageUnavailable
 }
 
-/// Only recovery may use this tenant fallback. Its head must come from the
-/// stored pointer or a validated server acknowledgement, never a request/ref.
-pub fn recovery_chain(
-  storage: store.Backend,
-  topic: String,
-  head: String,
-) -> Result(List(#(String, String)), PublicationError) {
-  collect_chain(
-    storage,
-    topic,
-    head,
-    fn(sha) {
-      case fetch_commit(storage, topic, sha) {
-        Ok(body) -> Ok(body)
-        Error(store.NotFound) ->
-          store.get_object(storage, object_namespace(topic), sha)
-        Error(store.Unavailable) -> Error(store.Unavailable)
-      }
-    },
-    set.new(),
-    [],
-  )
-}
-
+/// A document's published first-parent chain, newest first, as `#(sha, body)`.
+///
+/// Each commit must hash to its id and name a readable root tree, so a damaged
+/// chain is an error rather than a short history.
 pub fn published_chain(
   storage: store.Backend,
   topic: String,
   head: String,
 ) -> Result(List(#(String, String)), PublicationError) {
-  collect_chain(
-    storage,
-    topic,
-    head,
-    fetch_commit(storage, topic, _),
-    set.new(),
-    [],
-  )
-}
-
-/// Copy only the chain validated from server publication evidence, inside its actor.
-pub fn adopt_commits(
-  storage: store.Backend,
-  topic: String,
-  bodies: List(#(String, String)),
-) -> Result(Nil, PublicationError) {
-  list.try_each(bodies, fn(entry) {
-    case fetch_commit(storage, topic, entry.0) {
-      Ok(body) if body == entry.1 -> Ok(Nil)
-      Ok(_) ->
-        Error(CorruptPublication(
-          "Document commit differs from publication evidence",
-        ))
-      Error(store.Unavailable) -> Error(StorageUnavailable)
-      Error(store.NotFound) ->
-        store.put_object(storage, topic, entry.0, entry.1)
-        |> result.replace_error(StorageUnavailable)
-    }
-  })
+  collect_chain(storage, topic, head, set.new(), [])
 }
 
 fn collect_chain(
   storage: store.Backend,
   topic: String,
   sha: String,
-  fetch_commit: fn(String) -> Result(String, store.ReadError),
   seen: set.Set(String),
   collected: List(#(String, String)),
 ) -> Result(List(#(String, String)), PublicationError) {
@@ -99,7 +49,7 @@ fn collect_chain(
     False -> Ok(Nil)
   })
   use body <- result.try(
-    fetch_commit(sha)
+    fetch_commit(storage, topic, sha)
     |> result.map_error(fn(error) {
       case error {
         store.NotFound -> CorruptPublication("Published commit is missing")
@@ -132,20 +82,13 @@ fn collect_chain(
   case commit.parents {
     [] -> Ok(list.reverse(collected))
     [parent, ..] ->
-      collect_chain(
-        storage,
-        topic,
-        parent,
-        fetch_commit,
-        set.insert(seen, sha),
-        collected,
-      )
+      collect_chain(storage, topic, parent, set.insert(seen, sha), collected)
   }
 }
 
 /// Store an object's raw body, returning its content-addressed id.
 ///
-/// Commits belong to a document. Blobs and trees remain tenant-shared because
+/// Commits belong to a document. Blobs and trees are tenant-shared because
 /// Routerlicious drivers cache uploaded hashes across documents.
 pub fn create(
   storage: store.Backend,
@@ -167,20 +110,13 @@ pub fn create(
   Ok(sha)
 }
 
-/// Fetch an object's raw body by SHA within a tenant.
-///
-/// The document-scoped fallback preserves objects written by older Floodgate
-/// releases while new writes use the Routerlicious-compatible tenant scope.
+/// Fetch a blob or tree's raw body by SHA within the document's tenant.
 pub fn fetch(
   storage: store.Backend,
   topic: String,
   sha: String,
 ) -> Result(String, store.ReadError) {
-  case store.get_object(storage, object_namespace(topic), sha) {
-    Ok(body) -> Ok(body)
-    Error(store.NotFound) -> store.get_object(storage, topic, sha)
-    Error(store.Unavailable) -> Error(store.Unavailable)
-  }
+  store.get_object(storage, object_namespace(topic), sha)
 }
 
 pub fn fetch_commit(
@@ -231,40 +167,11 @@ pub fn get_ref(
   store.get_ref(storage, tenant, rest.normalize_ref(ref))
 }
 
-/// The ref a document's latest summary commit is published under. `GET /commits`
-/// resolves `?sha=<documentId>` through it, so it is how a loading client
-/// discovers the newest snapshot.
+/// The ref name a document's latest summary is served under. It is derived
+/// from the document's summary pointer on every read and never stored, so it
+/// cannot disagree with the pointer (ADR-011).
 pub fn summary_ref(document_id: String) -> String {
   "refs/heads/" <> document_id
-}
-
-/// Publish the actor's summary pointer after its durable proposal and response.
-pub fn publish_summary_ref(
-  storage: store.Backend,
-  tenant: String,
-  document_id: String,
-  sha: String,
-) -> Result(Nil, Nil) {
-  put_ref(storage, tenant, summary_ref(document_id), sha)
-}
-
-/// Reconcile the server-owned ref under the document actor's ownership.
-pub fn reconcile_summary_ref(
-  storage: store.Backend,
-  tenant: String,
-  document_id: String,
-  summary: Option(#(String, Int)),
-) -> Result(Nil, Nil) {
-  case summary {
-    None -> store.delete_ref(storage, tenant, summary_ref(document_id))
-    Some(#(sha, _)) ->
-      case get_ref(storage, tenant, summary_ref(document_id)) {
-        Ok(existing) if existing == sha -> Ok(Nil)
-        Ok(_) | Error(store.NotFound) ->
-          publish_summary_ref(storage, tenant, document_id, sha)
-        Error(store.Unavailable) -> Error(Nil)
-      }
-  }
 }
 
 pub fn head_document(ref: String) -> Option(String) {
@@ -296,53 +203,21 @@ pub fn object_response(
   body: String,
   recursive: Bool,
 ) -> Result(json.Json, ObjectError) {
-  // Silt's Fetch error is Nil, and its recursive walker treats failed reads
-  // as missing children. Resolve storage first so an outage cannot produce a
-  // successful but incomplete snapshot. Silt still owns the wire encoding.
-  use bodies <- result.try(case kind == "trees" && recursive {
-    True ->
-      cache_trees(storage, topic, body, 64, dict.from_list([#(sha, body)]))
-    False -> Ok(dict.new())
-  })
+  // Silt walks child trees through this fetch. It reports a missing child as
+  // `InvalidObject` and an outage as `StoreUnavailable`, never a partial tree.
   rest.object_response(base_url, tenant, kind, sha, body, recursive, fn(sha) {
-    dict.get(bodies, sha)
-  })
-  |> result.replace_error(InvalidObject)
-}
-
-fn cache_trees(
-  storage: store.Backend,
-  topic: String,
-  body: String,
-  depth: Int,
-  bodies: dict.Dict(String, String),
-) -> Result(dict.Dict(String, String), ObjectError) {
-  use entries <- result.try(
-    object.decode_tree(body) |> result.replace_error(InvalidObject),
-  )
-  list.try_fold(entries, bodies, fn(bodies, entry) {
-    case entry.kind == "tree" && depth > 0 {
-      False -> Ok(bodies)
-      True -> {
-        use child <- result.try(case dict.get(bodies, entry.sha) {
-          Ok(body) -> Ok(body)
-          Error(Nil) ->
-            fetch(storage, topic, entry.sha)
-            |> result.map_error(fn(error) {
-              case error {
-                store.NotFound -> InvalidObject
-                store.Unavailable -> ObjectStorageUnavailable
-              }
-            })
-        })
-        cache_trees(
-          storage,
-          topic,
-          child,
-          depth - 1,
-          dict.insert(bodies, entry.sha, child),
-        )
+    fetch(storage, topic, sha)
+    |> result.map_error(fn(error) {
+      case error {
+        store.NotFound -> rest.Missing
+        store.Unavailable -> rest.Unavailable
       }
+    })
+  })
+  |> result.map_error(fn(error) {
+    case error {
+      rest.InvalidObject -> InvalidObject
+      rest.StoreUnavailable -> ObjectStorageUnavailable
     }
   })
 }

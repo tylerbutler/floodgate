@@ -14,7 +14,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import gleeunit/should
-import signet/jwt
+import signet/claims
 import signet/types
 import summary_fixture
 
@@ -73,27 +73,27 @@ pub fn auth_error_response_matches_levee_test() -> Nil {
 
   floodgate.auth_error_status(auth.BadSignature) |> should.equal(401)
 
-  floodgate.auth_error_status(auth.BadClaims(jwt.TokenExpired(1, 2)))
+  floodgate.auth_error_status(auth.BadClaims(claims.TokenExpired(1, 2)))
   |> should.equal(401)
-  floodgate.auth_error_message(auth.BadClaims(jwt.TokenExpired(1, 2)))
+  floodgate.auth_error_message(auth.BadClaims(claims.TokenExpired(1, 2)))
   |> string.contains("expired")
   |> should.be_true
 
   // Levee answers 403 for these; floodgate stays 401 so the official driver
   // can refresh and retry rather than treating the rejection as fatal.
   floodgate.auth_error_status(
-    auth.BadClaims(jwt.MissingScope(types.DocWrite, [])),
+    auth.BadClaims(claims.MissingScope(types.DocWrite, [])),
   )
   |> should.equal(401)
   floodgate.auth_error_message(
-    auth.BadClaims(jwt.MissingScope(types.DocWrite, [])),
+    auth.BadClaims(claims.MissingScope(types.DocWrite, [])),
   )
   |> string.contains("scope")
   |> should.be_true
 
-  floodgate.auth_error_status(auth.BadClaims(jwt.DocumentMismatch("a", "b")))
+  floodgate.auth_error_status(auth.BadClaims(claims.DocumentMismatch("a", "b")))
   |> should.equal(401)
-  floodgate.auth_error_status(auth.BadClaims(jwt.TenantMismatch("a", "b")))
+  floodgate.auth_error_status(auth.BadClaims(claims.TenantMismatch("a", "b")))
   |> should.equal(401)
 }
 
@@ -461,37 +461,33 @@ pub fn read_connect_repairs_unmatched_durable_joins_test() -> Nil {
   session.clients(document_session, topic) |> should.equal(["reader"])
 }
 
-pub fn missing_summary_ref_is_restored_only_under_document_ownership_test() -> Nil {
+/// The published head lives only in the document's summary pointer. Reads
+/// derive `refs/heads/<document>` from it, so there is no stored ref to repair.
+pub fn published_head_is_never_stored_as_a_ref_test() -> Nil {
   let backend = {
     memory_store.new() |> should.be_ok
   }
-  let tenant = "ref-repair"
+  let tenant = "ref-derived"
   let document_id = "doc"
-  let topic = "document:" <> tenant <> ":" <> document_id
-
-  // The state a crash between `put_summary` and the ref write leaves behind.
-  let tree = summary_fixture.tree(backend, topic, "repair")
-  let sha = summary_fixture.commit(backend, topic, tree, [], "repair")
+  let topic = store.topic(tenant, document_id)
+  let tree = summary_fixture.tree(backend, topic, "head")
+  let sha = summary_fixture.commit(backend, topic, tree, [], "head")
   let assert Ok(Nil) = store.put_summary(backend, topic, sha, 5)
-  git.get_ref(backend, tenant, git.summary_ref(document_id))
-  |> should.equal(Error(store.NotFound))
 
   let document_session = {
     session.start_with_backend(backend) |> should.be_ok
   }
-  { session.sequence_number(document_session, topic) |> should.be_ok }
-  |> should.equal(5)
-  git.get_ref(backend, tenant, git.summary_ref(document_id))
-  |> should.equal(Error(store.NotFound))
+  session.published_summary(document_session, topic)
+  |> should.equal(Ok(Some(#(sha, 5))))
   { session.join(document_session, topic, "reader") |> should.be_ok }
   |> should.be_true
   git.get_ref(backend, tenant, git.summary_ref(document_id))
-  |> should.equal(Ok(sha))
+  |> should.equal(Error(store.NotFound))
 }
 
-/// A ref that merely lags is safe — a client discovering an older snapshot just
-/// replays more ops — and clients may move refs through the Historian API, so the
-/// repair must only fill in a missing ref, never overwrite one.
+/// Recovery never writes the refs table. A row stored under a document head
+/// before the document existed stays as it is, and the head read uses the
+/// pointer instead of that row.
 pub fn storage_only_rehydrate_does_not_write_an_existing_ref_test() -> Nil {
   let backend = {
     memory_store.new() |> should.be_ok
@@ -516,6 +512,8 @@ pub fn storage_only_rehydrate_does_not_write_an_existing_ref_test() -> Nil {
   }
   { session.sequence_number(document_session, topic) |> should.be_ok }
   |> should.equal(5)
+  session.published_summary(document_session, topic)
+  |> should.equal(Ok(Some(#(sha, 5))))
   git.get_ref(backend, tenant, git.summary_ref(document_id))
   |> should.equal(Ok("client-chosen-sha"))
 }
@@ -1448,7 +1446,7 @@ pub fn submit_summary_is_durable_before_it_acks_test() -> Nil {
   |> should.equal(Ok(#("handle-1", summary_sequence_number)))
 }
 
-pub fn summary_publication_writes_ref_before_reply_test() -> Nil {
+pub fn summary_publication_writes_pointer_before_reply_test() -> Nil {
   let backend = {
     memory_store.new() |> should.be_ok
   }
@@ -1504,9 +1502,12 @@ pub fn summary_publication_writes_ref_before_reply_test() -> Nil {
   }
   process.send(events, "reply")
   collect_write_events(events)
-  |> should.equal(["objects", "proposal", "response", "pointer", "ref", "reply"])
+  |> should.equal(["objects", "proposal", "response", "pointer", "reply"])
   let assert Ok(#(sha, 1)) = session.summary(document_session, topic)
-  git.get_ref(backend, "publish-order", "heads/doc") |> should.equal(Ok(sha))
+  session.published_summary(document_session, topic)
+  |> should.equal(Ok(Some(#(sha, 1))))
+  git.get_ref(backend, "publish-order", "heads/doc")
+  |> should.equal(Error(store.NotFound))
 }
 
 fn collect_write_events(events: process.Subject(String)) -> List(String) {
@@ -1534,14 +1535,10 @@ pub fn initialized_summary_is_published_before_created_test() -> Nil {
     |> should.be_ok
   }
   let assert Ok(#(sha, 10)) = session.summary(document_session, topic)
-  git.get_ref(backend, "initial-publish", "heads/doc:branch")
-  |> should.equal(Ok(sha))
-  let assert Ok(Nil) =
-    store.delete_ref(backend, "initial-publish", "refs/heads/doc:branch")
   session.published_summary(document_session, topic)
   |> should.equal(Ok(Some(#(sha, 10))))
   git.get_ref(backend, "initial-publish", "heads/doc:branch")
-  |> should.equal(Ok(sha))
+  |> should.equal(Error(store.NotFound))
 }
 
 pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
@@ -1551,11 +1548,11 @@ pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
   let entered = process.new_subject()
   let finished = process.new_subject()
   let blocked =
-    store.Backend(..backend, put_ref: fn(tenant, ref, sha) {
+    store.Backend(..backend, put_summary: fn(topic, sha, sequence_number) {
       let release = process.new_subject()
       process.send(entered, release)
       let assert Ok(Nil) = process.receive(release, 5000)
-      backend.put_ref(tenant, ref, sha)
+      backend.put_summary(topic, sha, sequence_number)
     })
   let document_session = {
     session.start_with_backend(blocked) |> should.be_ok
@@ -1656,8 +1653,8 @@ pub fn assert_summary_recovery(backend: store.Backend) -> Nil {
   list.each(
     [
       "objects", "proposal", "nack", "ack", "older-pointer", "newer-pointer",
-      "initial", "malformed", "client-authored", "unmatched", "missing-commit",
-      "wrong-sequence", "old-ack", "string-contents",
+      "initial", "malformed", "client-authored", "missing-commit", "old-ack",
+      "string-contents",
     ],
     fn(kind) {
       let topic = store.topic("recover-matrix", kind)
@@ -1693,14 +1690,7 @@ pub fn assert_summary_recovery(backend: store.Backend) -> Nil {
                 "\"clientId\":null",
                 "\"clientId\":\"client\"",
               )
-            "unmatched" -> summary_fixture.ack(4, proposed)
             "missing-commit" -> summary_fixture.ack(5, "missing")
-            "wrong-sequence" ->
-              string.replace(
-                ack,
-                "\"sequenceNumber\":6",
-                "\"sequenceNumber\":7",
-              )
             "string-contents" -> summary_fixture.stringify_contents(ack)
             _ -> ack
           }
@@ -1778,7 +1768,7 @@ pub fn acknowledged_summary_without_pointer_recovers_without_writing_during_read
   |> should.equal(2)
 }
 
-pub fn recovery_rejects_damaged_or_conflicting_publication_test() -> Nil {
+pub fn recovery_rejects_a_missing_pointer_commit_test() -> Nil {
   let backend = {
     memory_store.new() |> should.be_ok
   }
@@ -1786,24 +1776,14 @@ pub fn recovery_rejects_damaged_or_conflicting_publication_test() -> Nil {
   let assert Ok(Nil) = store.put_summary(backend, topic, "missing", 5)
   let assert Error(git.CorruptPublication(_)) =
     document_state.recover(backend, topic)
-  let tree = summary_fixture.tree(backend, topic, "snapshot")
-  let stored = summary_fixture.commit(backend, topic, tree, [], "stored")
-  let competing = summary_fixture.commit(backend, topic, tree, [], "competing")
-  let assert Ok(Nil) = store.put_summary(backend, topic, stored, 5)
-  let assert Ok(Nil) =
-    store.put_op(backend, topic, 5, summary_fixture.proposal(5, 0, tree, ""))
-  let assert Ok(Nil) =
-    store.put_op(backend, topic, 6, summary_fixture.ack(5, competing))
-  let assert Error(git.CorruptPublication(_)) =
-    document_state.recover(backend, topic)
   Nil
 }
 
-pub fn historian_reads_reconcile_refs_without_creating_documents_test() -> Nil {
-  assert_ref_reconciliation({ memory_store.new() |> should.be_ok })
+pub fn document_heads_are_derived_without_creating_documents_test() -> Nil {
+  assert_document_heads({ memory_store.new() |> should.be_ok })
 }
 
-pub fn assert_ref_reconciliation(backend: store.Backend) -> Nil {
+pub fn assert_document_heads(backend: store.Backend) -> Nil {
   let topic = store.topic("ref-read", "doc")
   let tree = summary_fixture.tree(backend, topic, "head")
   let head = summary_fixture.commit(backend, topic, tree, [], "head")
@@ -1811,31 +1791,22 @@ pub fn assert_ref_reconciliation(backend: store.Backend) -> Nil {
   let document_session = {
     session.start_with_backend(backend) |> should.be_ok
   }
-  list.each(["missing", "older", "ahead"], fn(ref) {
-    case ref {
-      "missing" -> Nil
-      _ -> {
-        let assert Ok(Nil) = git.put_ref(backend, "ref-read", "heads/doc", ref)
-        Nil
-      }
-    }
-    session.published_summary(document_session, topic)
-    |> should.equal(Ok(Some(#(head, 5))))
-    git.get_ref(backend, "ref-read", "heads/doc") |> should.equal(Ok(head))
-  })
+  // A stored row under the head neither changes the published head nor is
+  // changed by reading it.
+  let assert Ok(Nil) = git.put_ref(backend, "ref-read", "heads/doc", "stray")
+  session.published_summary(document_session, topic)
+  |> should.equal(Ok(Some(#(head, 5))))
+  git.get_ref(backend, "ref-read", "heads/doc") |> should.equal(Ok("stray"))
+
+  // An unknown document stays cold, even with a row under its head.
   let empty = store.topic("ref-read", "empty")
+  let assert Ok(Nil) = git.put_ref(backend, "ref-read", "heads/empty", head)
   let cached = session.cached_documents(document_session)
   session.published_summary(document_session, empty) |> should.equal(Ok(None))
   session.cached_documents(document_session) |> should.equal(cached)
-  let assert Ok(Nil) = git.put_ref(backend, "ref-read", "heads/empty", head)
-  session.published_summary(document_session, empty) |> should.equal(Ok(None))
-  git.get_ref(backend, "ref-read", "heads/empty")
-  |> should.equal(Error(store.NotFound))
   { session.exists(document_session, empty) |> should.be_ok } |> should.be_false
-  { store.list_refs(backend, "ref-read") |> should.be_ok }
-  |> should.equal([#("refs/heads/doc", head)])
-  store.delete_ref(backend, "ref-read", "refs/heads/empty")
-  |> should.equal(Ok(Nil))
+
+  // Clients cannot write an existing document's head, or their own.
   session.write_ref(
     document_session,
     "ref-read",
@@ -1871,8 +1842,8 @@ pub fn assert_ref_reconciliation(backend: store.Backend) -> Nil {
     |> should.be_ok
   }
   |> should.equal(session.Created)
-  git.get_ref(backend, "ref-read", "heads/generic")
-  |> should.equal(Error(store.NotFound))
+  session.published_summary(document_session, generic)
+  |> should.equal(Ok(None))
   session.write_ref(
     document_session,
     "ref-read",
@@ -1884,7 +1855,9 @@ pub fn assert_ref_reconciliation(backend: store.Backend) -> Nil {
   |> should.equal(session.RefReserved)
 }
 
-pub fn failed_ref_repair_surfaces_error_and_retries_test() -> Nil {
+/// Published heads no longer touch the refs table, so a refs outage cannot
+/// make a head unreadable. Generic ref writes still report the outage.
+pub fn ref_storage_failures_do_not_affect_published_heads_test() -> Nil {
   let backend = {
     memory_store.new() |> should.be_ok
   }
@@ -1892,30 +1865,22 @@ pub fn failed_ref_repair_surfaces_error_and_retries_test() -> Nil {
   let tree = summary_fixture.tree(backend, topic, "head")
   let head = summary_fixture.commit(backend, topic, tree, [], "head")
   let assert Ok(Nil) = store.put_summary(backend, topic, head, 5)
-  let failing = store.Backend(..backend, put_ref: fn(_, _, _) { Error(Nil) })
-  session.published_summary(
-    { session.start_with_backend(failing) |> should.be_ok },
-    topic,
-  )
-  |> should.equal(Error(git.StorageUnavailable))
-  session.published_summary(
-    { session.start_with_backend(backend) |> should.be_ok },
-    topic,
-  )
-  |> should.equal(Ok(Some(#(head, 5))))
-  let unreadable =
+  let failing =
     store.Backend(
       ..backend,
-      get_ref: fn(_, _) { Error(store.Unavailable) },
+      put_ref: fn(_, _, _) { Error(Nil) },
       create_ref: fn(_, _, _) { Error(Nil) },
+      delete_ref: fn(_, _) { Error(Nil) },
+      get_ref: fn(_, _) { Error(store.Unavailable) },
+      list_refs: fn(_) { Error(Nil) },
     )
-  session.published_summary(
-    { session.start_with_backend(unreadable) |> should.be_ok },
-    topic,
-  )
-  |> should.equal(Error(git.StorageUnavailable))
+  let document_session = {
+    session.start_with_backend(failing) |> should.be_ok
+  }
+  session.published_summary(document_session, topic)
+  |> should.equal(Ok(Some(#(head, 5))))
   session.write_ref(
-    { session.start_with_backend(unreadable) |> should.be_ok },
+    document_session,
     "ref-failure",
     "doc",
     "heads/other",
@@ -1923,25 +1888,9 @@ pub fn failed_ref_repair_surfaces_error_and_retries_test() -> Nil {
     True,
   )
   |> should.equal(session.RefUnavailable)
-  let stray = store.topic("ref-failure", "stray")
-  let assert Ok(Nil) = git.put_ref(backend, "ref-failure", "heads/stray", head)
-  let undeletable =
-    store.Backend(..backend, delete_ref: fn(_, _) { Error(Nil) })
-  session.published_summary(
-    { session.start_with_backend(undeletable) |> should.be_ok },
-    stray,
-  )
-  |> should.equal(Error(git.StorageUnavailable))
-  session.published_summary(
-    { session.start_with_backend(backend) |> should.be_ok },
-    stray,
-  )
-  |> should.equal(Ok(None))
-  git.get_ref(backend, "ref-failure", "heads/stray")
-  |> should.equal(Error(store.NotFound))
 }
 
-pub fn published_commit_ownership_and_legacy_adoption_test() -> Nil {
+pub fn published_commit_ownership_test() -> Nil {
   assert_commit_ownership({ memory_store.new() |> should.be_ok })
 }
 
@@ -1950,7 +1899,7 @@ pub fn publication_failures_preserve_the_durable_prefix_test() -> Nil {
 }
 
 pub fn assert_publication_failure_prefixes(backend: store.Backend) -> Nil {
-  list.each(["object", "proposal", "response", "pointer", "ref"], fn(stage) {
+  list.each(["object", "proposal", "response", "pointer"], fn(stage) {
     let topic = store.topic("failure-prefix", stage)
     let tree = summary_fixture.tree(backend, topic, stage)
     let commits = process.new_subject()
@@ -1973,12 +1922,6 @@ pub fn assert_publication_failure_prefixes(backend: store.Backend) -> Nil {
           case stage {
             "pointer" -> Error(Nil)
             _ -> backend.put_summary(topic, sha, sequence_number)
-          }
-        },
-        put_ref: fn(tenant, ref, sha) {
-          case stage {
-            "ref" -> Error(Nil)
-            _ -> backend.put_ref(tenant, ref, sha)
           }
         },
       )
@@ -2024,7 +1967,7 @@ pub fn assert_publication_failure_prefixes(backend: store.Backend) -> Nil {
     }
     list.length(durable) |> should.equal(count)
     let expected = case stage {
-      "pointer" | "ref" -> Some(#(commit, 1))
+      "pointer" -> Some(#(commit, 1))
       _ -> None
     }
     // Shelf's one-file cap closes the failed document before recovery.
@@ -2061,9 +2004,12 @@ pub fn assert_commit_ownership(backend: store.Backend) -> Nil {
   |> should.be_ok
   |> should.equal(backend.get_object(a, staged) |> should.be_ok)
   store.get_object(backend, b, staged) |> should.equal(Error(store.NotFound))
+  // Trees are tenant-shared; commits are not, and the tree read has no
+  // document-scoped fallback that could reach one.
   git.fetch(backend, b, tree)
   |> should.be_ok
   |> should.equal(git.fetch(backend, a, tree) |> should.be_ok)
+  git.fetch(backend, a, staged) |> should.equal(Error(store.NotFound))
   let staged_session = {
     session.start_with_backend(backend) |> should.be_ok
   }
@@ -2074,24 +2020,14 @@ pub fn assert_commit_ownership(backend: store.Backend) -> Nil {
     |> should.be_ok
   }
   |> should.equal(session.Created)
-  let legacy =
-    store.Backend(..backend, put_object: fn(_, sha, body) {
-      backend.put_object(tenant, sha, body)
-    })
-  let root = summary_fixture.commit(legacy, a, tree, [], "legacy-root")
-  let head = summary_fixture.commit(legacy, a, tree, [root], "legacy-head")
-  let orphan = summary_fixture.commit(legacy, a, tree, [], "legacy-orphan")
+  let root = summary_fixture.commit(backend, a, tree, [], "root")
+  let head = summary_fixture.commit(backend, a, tree, [root], "head")
   let assert Ok(Nil) = store.put_summary(backend, a, head, 5)
   let document_session = {
     session.start_with_backend(backend) |> should.be_ok
   }
   session.published_summary(document_session, a)
   |> should.equal(Ok(Some(#(head, 5))))
-  store.get_object(backend, a, head)
-  |> should.equal(store.get_object(backend, tenant, head))
-  store.get_object(backend, a, root)
-  |> should.equal(store.get_object(backend, tenant, root))
-  store.get_object(backend, a, orphan) |> should.equal(Error(store.NotFound))
   session.published_summary(document_session, b) |> should.equal(Ok(None))
   store.get_object(backend, b, head) |> should.equal(Error(store.NotFound))
   summary_fixture.commit(backend, b, tree, [], "staged")
@@ -2137,47 +2073,16 @@ pub fn assert_commit_ownership(backend: store.Backend) -> Nil {
       1,
     )
 
-  let initial = store.topic(tenant, "legacy-initial")
-  let assert Ok(Nil) = store.put_summary(backend, initial, root, 0)
-  session.published_summary(document_session, initial)
-  |> should.equal(Ok(Some(#(root, 0))))
-  git.fetch_commit(backend, initial, root)
-  |> should.equal(store.get_object(backend, tenant, root))
-
-  let acknowledged = store.topic(tenant, "legacy-ack")
-  let proposal = summary_fixture.proposal(5, 0, tree, root)
-  let ack = summary_fixture.ack(5, head)
-  let assert Ok(Nil) = store.put_op(backend, acknowledged, 5, proposal)
-  let assert Ok(Nil) = store.put_op(backend, acknowledged, 6, ack)
-  session.published_summary(document_session, acknowledged)
-  |> should.equal(Ok(Some(#(head, 5))))
-  { store.get_ops(backend, acknowledged) |> should.be_ok }
-  |> should.equal([#(5, proposal), #(6, ack)])
-  git.fetch_commit(backend, acknowledged, root)
-  |> should.equal(store.get_object(backend, tenant, root))
-
-  let partial = store.topic(tenant, "legacy-partial")
-  let assert Ok(Nil) = store.put_summary(backend, partial, head, 5)
-  let failing =
-    store.Backend(..backend, put_object: fn(namespace, sha, body) {
-      case namespace == partial && sha == root {
-        True -> Error(Nil)
-        False -> backend.put_object(namespace, sha, body)
-      }
+  // A commit stored in the tenant namespace does not belong to any document,
+  // so a pointer naming it is damaged rather than adopted.
+  let tenant_scoped =
+    store.Backend(..backend, put_object: fn(_, sha, body) {
+      backend.put_object(tenant, sha, body)
     })
-  session.published_summary(
-    { session.start_with_backend(failing) |> should.be_ok },
-    partial,
-  )
-  |> should.equal(Error(git.StorageUnavailable))
-  git.fetch_commit(backend, partial, head)
-  |> should.equal(store.get_object(backend, tenant, head))
-  git.fetch_commit(backend, partial, root)
-  |> should.equal(Error(store.NotFound))
-  git.get_ref(backend, tenant, "heads/legacy-partial")
-  |> should.equal(Error(store.NotFound))
-  session.published_summary(document_session, partial)
-  |> should.equal(Ok(Some(#(head, 5))))
-  git.fetch_commit(backend, partial, root)
-  |> should.equal(store.get_object(backend, tenant, root))
+  let shared = summary_fixture.commit(tenant_scoped, a, tree, [], "shared")
+  let foreign = store.topic(tenant, "tenant-pointer")
+  let assert Ok(Nil) = store.put_summary(backend, foreign, shared, 0)
+  let assert Error(git.CorruptPublication(_)) =
+    session.published_summary(document_session, foreign)
+  Nil
 }

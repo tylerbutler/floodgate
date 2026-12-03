@@ -17,7 +17,6 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import silt/object
 import spillway/sequencing
 import spillway/session_logic
 
@@ -137,14 +136,16 @@ pub fn rehydrate(
 }
 
 pub type Recovery {
-  Recovery(
-    document: Document,
-    commit_bodies: List(#(String, String)),
-    warnings: List(String),
-  )
+  Recovery(document: Document, warnings: List(String))
 }
 
 /// Calculate publication and sequence state without changing storage.
+///
+/// The published head is the newer of the stored pointer and the latest
+/// server-written `summaryAck` in the op log whose commit exists. Publication
+/// writes the ack before the pointer, so after a crash the pointer can lag an
+/// ack but never lead one. An untrusted ack becomes a warning, not the head.
+/// See ADR-011.
 pub fn recover(
   storage: store.Backend,
   topic: String,
@@ -165,38 +166,26 @@ pub fn recover(
     Error(store.NotFound) -> Ok(#("", 0))
     Error(store.Unavailable) -> Error(git.StorageUnavailable)
   })
-  use pointer_chain <- result.try(case pointer.0 {
-    "" -> Ok([])
-    sha -> git.recovery_chain(storage, topic, sha)
+  use Nil <- result.try(case pointer.0 {
+    "" -> Ok(Nil)
+    sha ->
+      require_commit(storage, topic, sha, "Summary pointer commit is missing")
   })
-  let indexed = dict.from_list(ops)
-  use #(summary, chain, warnings) <- result.try(
-    list.try_fold(ops, #(pointer, pointer_chain, []), fn(selected, op) {
+  use #(summary, warnings) <- result.try(
+    list.try_fold(ops, #(pointer, []), fn(selected, op) {
       case
         json.parse(op.1, decode.field("type", decode.string, decode.success))
       {
         Ok("summaryAck") ->
-          case acknowledged_summary(storage, topic, indexed, op) {
+          case acknowledged_summary(storage, topic, op.1) {
             Error(git.StorageUnavailable) -> Error(git.StorageUnavailable)
             Error(git.CorruptPublication(reason)) ->
-              Ok(#(selected.0, selected.1, [reason, ..selected.2]))
-            Ok(#(candidate, bodies)) -> {
-              case
-                candidate.1 == selected.0.1
-                && candidate.0 != selected.0.0
-                && selected.0.0 != ""
-              {
-                True ->
-                  Error(git.CorruptPublication(
-                    "Conflicting publications at the same proposal sequence",
-                  ))
-                False ->
-                  case candidate.1 > selected.0.1 || selected.0.0 == "" {
-                    True -> Ok(#(candidate, bodies, selected.2))
-                    False -> Ok(selected)
-                  }
+              Ok(#(selected.0, [reason, ..selected.1]))
+            Ok(candidate) ->
+              case candidate.1 > selected.0.1 || selected.0.0 == "" {
+                True -> Ok(#(candidate, selected.1))
+                False -> Ok(selected)
               }
-            }
           }
         Ok(_) | Error(_) -> Ok(selected)
       }
@@ -219,44 +208,41 @@ pub fn recover(
       presence: dict.new(),
       last_touched_ms: now_ms(),
     ),
-    chain,
     list.reverse(warnings),
   ))
 }
 
+/// The commit and proposal sequence number a stored `summaryAck` publishes.
+///
+/// Only the server writes acks with no client id and client sequence number
+/// -1; a client op always carries both. The commit must exist in this
+/// document's namespace.
 fn acknowledged_summary(
   storage: store.Backend,
   topic: String,
-  ops: Dict(Int, String),
-  op: #(Int, String),
-) -> Result(#(#(String, Int), List(#(String, String))), git.PublicationError) {
+  message: String,
+) -> Result(#(String, Int), git.PublicationError) {
   let envelope = {
     use client <- decode.field("clientId", decode.optional(decode.string))
     use client_sequence_number <- decode.field(
       "clientSequenceNumber",
       decode.int,
     )
-    use sequence_number <- decode.field("sequenceNumber", decode.int)
-    use reference <- decode.field("referenceSequenceNumber", decode.int)
-    decode.success(#(client, client_sequence_number, sequence_number, reference))
+    decode.success(client == None && client_sequence_number == -1)
   }
-  use #(client, client_sequence_number, sequence_number, reference) <- result.try(
-    json.parse(op.1, envelope)
+  use server_authored <- result.try(
+    json.parse(message, envelope)
     |> result.replace_error(git.CorruptPublication(
       "Invalid summaryAck envelope",
     )),
   )
-  use Nil <- result.try(
-    case
-      client == None && client_sequence_number == -1 && sequence_number == op.0
-    {
-      True -> Ok(Nil)
-      False ->
-        Error(git.CorruptPublication(
-          "Summary acknowledgement is not server-authored",
-        ))
-    },
-  )
+  use Nil <- result.try(case server_authored {
+    True -> Ok(Nil)
+    False ->
+      Error(git.CorruptPublication(
+        "Summary acknowledgement is not server-authored",
+      ))
+  })
   let ack_contents = {
     use handle <- decode.field("handle", decode.string)
     use proposal_sequence_number <- decode.subfield(
@@ -266,78 +252,28 @@ fn acknowledged_summary(
     decode.success(#(handle, proposal_sequence_number))
   }
   use #(handle, proposal_sequence_number) <- result.try(contents(
-    op.1,
+    message,
     ack_contents,
   ))
-  use Nil <- result.try(
-    case
-      reference == proposal_sequence_number
-      && sequence_number == proposal_sequence_number + 1
-    {
-      True -> Ok(Nil)
-      False ->
-        Error(git.CorruptPublication(
-          "Summary acknowledgement sequence fields disagree",
-        ))
-    },
-  )
-  use proposal <- result.try(
-    dict.get(ops, proposal_sequence_number)
-    |> result.replace_error(git.CorruptPublication(
-      "Summary acknowledgement has no proposal",
-    )),
-  )
-  let proposal_envelope = {
-    use kind <- decode.field("type", decode.string)
-    use client <- decode.field("clientId", decode.string)
-    use sequence_number <- decode.field("sequenceNumber", decode.int)
-    decode.success(#(kind, client, sequence_number))
-  }
-  use #(kind, client, sequence_number) <- result.try(
-    json.parse(proposal, proposal_envelope)
-    |> result.replace_error(git.CorruptPublication(
-      "Invalid summary proposal envelope",
-    )),
-  )
-  use Nil <- result.try(
-    case
-      kind == "summarize"
-      && client != ""
-      && sequence_number == proposal_sequence_number
-    {
-      True -> Ok(Nil)
-      False ->
-        Error(git.CorruptPublication(
-          "Summary acknowledgement does not reference a summarize proposal",
-        ))
-    },
-  )
-  let proposal_contents = {
-    use _handle <- decode.field("handle", decode.string)
-    use _head <- decode.field("head", decode.string)
-    use parents <- decode.field("parents", decode.list(decode.string))
-    decode.success(parents)
-  }
-  use parents <- result.try(contents(proposal, proposal_contents))
-  use chain <- result.try(git.recovery_chain(storage, topic, handle))
-  use #(_, body) <- result.try(
-    list.first(chain)
-    |> result.replace_error(git.CorruptPublication(
-      "Acknowledged commit chain is empty",
-    )),
-  )
-  use commit <- result.try(
-    object.decode_commit(body)
-    |> result.replace_error(git.CorruptPublication(
-      "Acknowledged commit is invalid",
-    )),
-  )
-  case commit.parents == parents {
-    True -> Ok(#(#(handle, proposal_sequence_number), chain))
-    False ->
-      Error(git.CorruptPublication(
-        "Acknowledged commit parents disagree with its proposal",
-      ))
+  use Nil <- result.try(require_commit(
+    storage,
+    topic,
+    handle,
+    "Acknowledged commit is missing",
+  ))
+  Ok(#(handle, proposal_sequence_number))
+}
+
+fn require_commit(
+  storage: store.Backend,
+  topic: String,
+  sha: String,
+  missing: String,
+) -> Result(Nil, git.PublicationError) {
+  case git.fetch_commit(storage, topic, sha) {
+    Ok(_) -> Ok(Nil)
+    Error(store.NotFound) -> Error(git.CorruptPublication(missing))
+    Error(store.Unavailable) -> Error(git.StorageUnavailable)
   }
 }
 

@@ -222,6 +222,19 @@ describe.runIf(floodgateAvailable && !isLeveeProxyTarget)(
 					expect.objectContaining({ ref: `refs/heads/${a}` }),
 				]),
 			);
+			const ownRefs = await floodgateFetch(
+				FLOODGATE_REST_ENDPOINTS.gitRefs(FLOODGATE_TENANT_ID),
+				{ documentId: a },
+			);
+			expect(ownRefs.status).toBe(200);
+			expect(await ownRefs.json()).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						ref: `refs/heads/${a}`,
+						object: expect.objectContaining({ sha: version.published }),
+					}),
+				]),
+			);
 			const reservedBeforeCreate = await floodgateFetch(
 				FLOODGATE_REST_ENDPOINTS.gitRefs(FLOODGATE_TENANT_ID),
 				{

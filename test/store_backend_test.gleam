@@ -67,13 +67,13 @@ pub fn shelf_recovers_acknowledged_summary_history_test() -> Nil {
   })
 }
 
-pub fn shelf_reconciles_summary_refs_and_their_index_test() -> Nil {
-  floodgate_test.assert_ref_reconciliation({
+pub fn shelf_derives_document_heads_test() -> Nil {
+  floodgate_test.assert_document_heads({
     shelf_store.new(unique_directory()) |> should.be_ok
   })
 }
 
-pub fn shelf_preserves_document_commit_ownership_and_legacy_history_test() -> Nil {
+pub fn shelf_preserves_document_commit_ownership_test() -> Nil {
   floodgate_test.assert_commit_ownership({
     shelf_store.new(unique_directory()) |> should.be_ok
   })
@@ -584,6 +584,8 @@ pub fn eager_shelf_owners_and_resources_follow_embedding_lifetime_test() -> Nil 
   let before = runtime.processes()
   let files_before = runtime.dets_tables()
   let ready = process.new_subject()
+  // Five shared tables (refs, ref index, tenants, admin users, admin
+  // sessions) plus the one document file.
   let embedding =
     process.spawn_unlinked(fn() {
       let backend = shelf_store.new(unique_directory()) |> should.be_ok
@@ -598,7 +600,7 @@ pub fn eager_shelf_owners_and_resources_follow_embedding_lifetime_test() -> Nil 
       let files =
         runtime.dets_tables()
         |> list.filter(fn(name) { !list.contains(files_before, name) })
-      runtime.await(fn() { list.length(runtime.guardians(owners)) == 7 }, 100)
+      runtime.await(fn() { list.length(runtime.guardians(owners)) == 6 }, 100)
       let stop = process.new_subject()
       process.send(ready, #(
         owners,
@@ -612,9 +614,9 @@ pub fn eager_shelf_owners_and_resources_follow_embedding_lifetime_test() -> Nil 
   let #(owners, tables, files, guardians, stop) =
     process.receive(ready, 5000) |> should.be_ok
   list.length(owners) |> should.equal(2)
-  { list.length(tables) >= 7 } |> should.be_true
-  list.length(files) |> should.equal(7)
-  list.length(guardians) |> should.equal(7)
+  { list.length(tables) >= 6 } |> should.be_true
+  list.length(files) |> should.equal(6)
+  list.length(guardians) |> should.equal(6)
   let monitor = process.monitor(embedding)
   process.send(stop, Nil)
   let assert Ok(process.ProcessDown(_, _, process.Normal)) =

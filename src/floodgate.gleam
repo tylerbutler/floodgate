@@ -1070,21 +1070,31 @@ fn refs_response(
         )
       {
         Error(_) -> storage_unavailable()
-        Ok(_) -> {
+        Ok(published) -> {
+          // The caller's own head is derived from its summary pointer, never
+          // read from the table, so a stale generic row cannot shadow it.
+          let own_head = git.summary_ref(claims.document_id)
           use refs <- storage_response(git.list_refs(storage, tenant))
           use visible <- storage_response(
             list.try_map(refs, fn(ref) {
               foreign_document_ref(storage, tenant, claims.document_id, ref.0)
-              |> result.map(fn(foreign) { #(ref, foreign) })
+              |> result.map(fn(foreign) { #(ref, foreign || ref.0 == own_head) })
             }),
           )
-          visible
-          |> list.filter_map(fn(entry) {
-            case entry.1 {
-              True -> Error(Nil)
-              False ->
-                Ok(git.ref_response(public_url, tenant, entry.0.0, entry.0.1))
-            }
+          let generic =
+            list.filter_map(visible, fn(entry) {
+              case entry.1 {
+                True -> Error(Nil)
+                False -> Ok(entry.0)
+              }
+            })
+          case published {
+            Some(#(sha, _)) -> [#(own_head, sha), ..generic]
+            None -> generic
+          }
+          |> list.sort(fn(left, right) { string.compare(left.0, right.0) })
+          |> list.map(fn(ref) {
+            git.ref_response(public_url, tenant, ref.0, ref.1)
           })
           |> json.preprocessed_array
           |> json.to_string

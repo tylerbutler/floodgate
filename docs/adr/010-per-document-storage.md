@@ -6,6 +6,8 @@
   [ADR-005](005-floodgate-storage-backend.md) (shelf/WriteThrough/public-ETS all
   stand; only "a handful of server-wide tables" changes), and closes its
   **known risk 2**
+- **Amended by:** [ADR-011](011-derived-summary-heads.md) (summary heads are
+  derived from the pointer, recovery trusts server acks, legacy reads removed)
 - **Related:** [ADR-001](https://github.com/tylerbutler/levee/blob/main/docs/adr/001-ets-public-access.md) (public ETS access),
   [ADR-004](004-coexisting-client-stacks.md) (decoupled server stacks)
 

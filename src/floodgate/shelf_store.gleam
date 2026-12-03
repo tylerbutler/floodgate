@@ -43,10 +43,6 @@ const retry_delay_ms = 10
 
 type Tables {
   Tables(
-    /// `#(topic, sha) → body`, the pre-per-document objects table. Retained
-    /// read-only as a fallback so blobs written before the split stay
-    /// readable; nothing writes to it any more. See `new`.
-    objects: PSet(#(String, String), String),
     refs: PSet(#(String, String), String),
     /// `tenant → ref`, the same index for `list_refs`.
     refs_index: PBag(String, String),
@@ -171,18 +167,8 @@ fn backend(
     put_object: fn(topic, sha, data) {
       document_store.put_object(document_store, topic, sha, data)
     },
-    // Legacy objects remain readable from the old shared table.
     get_object: fn(topic, sha) {
-      case document_store.get_object(document_store, topic, sha) {
-        Ok(data) -> Ok(data)
-        Error(store.Unavailable) -> Error(store.Unavailable)
-        Error(store.NotFound) ->
-          optional(
-            run(resolve, fn(tables) {
-              set.lookup(from: tables.objects, key: #(topic, sha))
-            }),
-          )
-      }
+      document_store.get_object(document_store, topic, sha)
     },
     put_ref: fn(tenant, ref, sha) {
       run(resolve, fn(tables) {
@@ -505,79 +491,61 @@ fn retry_create_ref(
 }
 
 fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
-  use objects <- result.try(open(
+  use refs <- result.try(open(
     data_directory,
-    "floodgate_objects",
-    "objects.dets",
+    "floodgate_refs",
+    "refs.dets",
     string_pair_key(),
     decode.string,
   ))
   case
     {
-      use refs <- result.try(open(
+      use refs_index <- result.try(open_bag(
         data_directory,
-        "floodgate_refs",
-        "refs.dets",
-        string_pair_key(),
+        "floodgate_refs_index",
+        "refs_index.dets",
+        decode.string,
         decode.string,
       ))
       case
         {
-          use refs_index <- result.try(open_bag(
+          use tenants <- result.try(open(
             data_directory,
-            "floodgate_refs_index",
-            "refs_index.dets",
+            "floodgate_tenants",
+            "tenants.dets",
             decode.string,
-            decode.string,
+            tenant_value(),
           ))
           case
             {
-              use tenants <- result.try(open(
+              use admin_users <- result.try(open(
                 data_directory,
-                "floodgate_tenants",
-                "tenants.dets",
+                "floodgate_admin_users",
+                "admin_users.dets",
                 decode.string,
-                tenant_value(),
+                admin_user_value(),
               ))
               case
                 {
-                  use admin_users <- result.try(open(
+                  use admin_sessions <- result.try(open(
                     data_directory,
-                    "floodgate_admin_users",
-                    "admin_users.dets",
+                    "floodgate_admin_sessions",
+                    "admin_sessions.dets",
                     decode.string,
-                    admin_user_value(),
+                    admin_session_value(),
                   ))
-                  case
-                    {
-                      use admin_sessions <- result.try(open(
-                        data_directory,
-                        "floodgate_admin_sessions",
-                        "admin_sessions.dets",
-                        decode.string,
-                        admin_session_value(),
-                      ))
-                      Ok(Tables(
-                        objects:,
-                        refs:,
-                        refs_index:,
-                        tenants:,
-                        admin_users:,
-                        admin_sessions:,
-                      ))
-                    }
-                  {
-                    Ok(tables) -> Ok(tables)
-                    Error(error) -> {
-                      let _ = set.close(admin_users)
-                      Error(error)
-                    }
-                  }
+                  Ok(Tables(
+                    refs:,
+                    refs_index:,
+                    tenants:,
+                    admin_users:,
+                    admin_sessions:,
+                  ))
                 }
               {
                 Ok(tables) -> Ok(tables)
                 Error(error) -> {
-                  let _ = set.close(tenants)
+                  let _ = set.close(admin_users)
                   Error(error)
                 }
               }
@@ -585,7 +553,7 @@ fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
           {
             Ok(tables) -> Ok(tables)
             Error(error) -> {
-              let _ = bag.close(refs_index)
+              let _ = set.close(tenants)
               Error(error)
             }
           }
@@ -593,7 +561,7 @@ fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
       {
         Ok(tables) -> Ok(tables)
         Error(error) -> {
-          let _ = set.close(refs)
+          let _ = bag.close(refs_index)
           Error(error)
         }
       }
@@ -601,7 +569,7 @@ fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
   {
     Ok(tables) -> Ok(tables)
     Error(error) -> {
-      let _ = set.close(objects)
+      let _ = set.close(refs)
       Error(error)
     }
   }
@@ -641,7 +609,6 @@ fn backfill_indexes(tables: Tables) -> Result(Nil, shelf.ShelfError) {
 }
 
 fn close_tables(tables: Tables) -> Nil {
-  let _ = set.close(tables.objects)
   let _ = set.close(tables.refs)
   let _ = bag.close(tables.refs_index)
   let _ = set.close(tables.tenants)
