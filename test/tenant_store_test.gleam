@@ -5,6 +5,58 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/list
 import gleeunit/should
+import shared_store_test_support as shared
+
+pub fn concurrent_secret_rotations_retain_both_slots_after_reopen_test() -> Nil {
+  use backend, name, directory <- shared.with_store
+  let tenant = store.create_tenant(backend, "Concurrent") |> should.be_ok
+  list.range(1, 20)
+  |> list.each(fn(_) {
+    let #(first, second) =
+      shared.concurrently(
+        fn() { store.regenerate_tenant_secret(backend, tenant.id, store.Slot1) },
+        fn() { store.regenerate_tenant_secret(backend, tenant.id, store.Slot2) },
+      )
+    let secret1 = first |> should.be_ok
+    let secret2 = second |> should.be_ok
+    store.get_tenant_secrets(backend, tenant.id)
+    |> should.equal(Ok(#(secret1, secret2)))
+  })
+  let secrets = store.get_tenant_secrets(backend, tenant.id)
+  shared.restart(name, directory)
+  store.get_tenant_secrets(backend, tenant.id) |> should.equal(secrets)
+}
+
+pub fn concurrent_delete_and_rotation_do_not_resurrect_tenants_test() -> Nil {
+  use backend, name, directory <- shared.with_store
+  let ids =
+    list.range(1, 20)
+    |> list.map(fn(_) {
+      let tenant = store.create_tenant(backend, "Deleted") |> should.be_ok
+      let #(deleted, rotated) =
+        shared.concurrently(
+          fn() { store.unregister_tenant(backend, tenant.id) },
+          fn() {
+            store.regenerate_tenant_secret(backend, tenant.id, store.Slot1)
+          },
+        )
+      deleted |> should.equal(Ok(Nil))
+      case rotated {
+        Ok(_) | Error(store.NotFound) -> Nil
+        Error(store.Unavailable) -> panic as "rotation storage unavailable"
+      }
+      store.get_tenant_secrets(backend, tenant.id)
+      |> should.equal(Error(store.NotFound))
+      store.regenerate_tenant_secret(backend, tenant.id, store.Slot2)
+      |> should.equal(Error(store.NotFound))
+      tenant.id
+    })
+  shared.restart(name, directory)
+  list.each(ids, fn(id) {
+    store.get_tenant_secrets(backend, id)
+    |> should.equal(Error(store.NotFound))
+  })
+}
 
 /// A fresh, unique on-disk data directory so each run starts from empty DETS
 /// (shelf persists via WriteThrough, so reused dirs would leak state between

@@ -11,10 +11,10 @@
 //// `WriteBack` + a GenServer that calls `save`/`close`; Floodgate has no such
 //// storage process, so WriteThrough delivers the same durability guarantee.)
 ////
-//// Shelf creates `protected` ETS tables (owner-only writes), but Floodgate
-//// writes from session actors and REST handler processes, so each table is
-//// swapped to `public` after opening — see `floodgate_shelf_ffi:make_table_public`,
-//// the analogue of levee's `storage_ffi_helpers:make_table_public`.
+//// Shared tables keep shelf's `protected` ETS access: callers read directly,
+//// but the owner serializes all mutations, including read-modify-write.
+//// Ref and index writes are ordered, not transactional; a partial write
+//// returns an error, and startup repairs missing index entries.
 ////
 //// Only data that is *not* document-scoped lives in the shared tables below.
 //// A document's own marker, ops, summary pointer, and git objects live in one
@@ -23,6 +23,7 @@
 
 import floodgate/admin_auth.{AdminSession, AdminUser}
 import floodgate/document_store.{type DocumentStore}
+import floodgate/safe_call
 import floodgate/store
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -32,6 +33,7 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
+import gleam/set as gleam_set
 import gleam/string
 import shelf
 import shelf/bag.{type PBag}
@@ -62,6 +64,31 @@ type Tables {
 
 pub type Message {
   Ping(process.Subject(Nil))
+  PutRef(String, String, String, process.Subject(Result(Nil, shelf.ShelfError)))
+  CreateRef(
+    String,
+    String,
+    String,
+    process.Subject(Result(Bool, shelf.ShelfError)),
+  )
+  DeleteRef(String, String, process.Subject(Result(Nil, shelf.ShelfError)))
+  RegisterTenant(
+    String,
+    String,
+    String,
+    String,
+    process.Subject(Result(Nil, shelf.ShelfError)),
+  )
+  RegenerateTenantSecret(
+    String,
+    store.TenantSlot,
+    String,
+    process.Subject(Result(String, shelf.ShelfError)),
+  )
+  UnregisterTenant(String, process.Subject(Result(Nil, shelf.ShelfError)))
+  PutAdminUser(AdminUser, process.Subject(Result(Nil, shelf.ShelfError)))
+  PutAdminSession(AdminSession, process.Subject(Result(Nil, shelf.ShelfError)))
+  DeleteAdminSession(String, process.Subject(Result(Nil, shelf.ShelfError)))
 }
 
 pub fn new_name() -> process.Name(Message) {
@@ -89,14 +116,7 @@ pub fn start_named(
     |> actor.returning(self)
     |> Ok
   })
-  |> actor.on_message(fn(tables, message) {
-    case message {
-      Ping(reply) -> {
-        process.send(reply, Nil)
-        actor.continue(tables)
-      }
-    }
-  })
+  |> actor.on_message(handle)
   |> actor.named(name)
   |> actor.start
 }
@@ -119,11 +139,7 @@ pub fn new(data_directory: String) -> Result(store.Backend, actor.StartError) {
     |> document_store.supervise(document_store)
     |> store.start_supervisor,
   )
-  Ok(
-    backend(fn() { lookup_tables(name) }, document_store, fn(builder) {
-      builder
-    }),
-  )
+  Ok(backend(name, document_store, fn(builder) { builder }))
 }
 
 /// A shelf backend whose shared table owner and per-document store are both
@@ -138,7 +154,7 @@ pub fn from_name(
   data_directory: String,
 ) -> store.Backend {
   let document_store = document_store.new(data_directory)
-  backend(fn() { lookup_tables(name) }, document_store, fn(builder) {
+  backend(name, document_store, fn(builder) {
     builder
     |> static_supervisor.add(child_spec(name, data_directory))
     |> document_store.supervise(document_store)
@@ -147,10 +163,11 @@ pub fn from_name(
 
 /// Build the storage boundary over shared tables and the document store.
 fn backend(
-  resolve: fn() -> Result(Tables, Nil),
+  name: process.Name(Message),
   document_store: DocumentStore,
   supervise: fn(static_supervisor.Builder) -> static_supervisor.Builder,
 ) -> store.Backend {
+  let resolve = fn() { lookup_tables(name) }
   store.Backend(
     supervise: supervise,
     open: fn() { resolve() |> result.map(fn(_) { Nil }) },
@@ -171,26 +188,15 @@ fn backend(
       document_store.get_object(document_store, topic, sha)
     },
     put_ref: fn(tenant, ref, sha) {
-      run(resolve, fn(tables) {
-        use _ <- result.try(set.insert(
-          into: tables.refs,
-          key: #(tenant, ref),
-          value: sha,
-        ))
-        bag.insert(into: tables.refs_index, key: tenant, value: ref)
-      })
+      write(name, PutRef(tenant, ref, sha, _))
       |> result.replace_error(Nil)
     },
     create_ref: fn(tenant, ref, sha) {
-      create_ref(resolve, tenant, ref, sha, False, retry_attempts)
+      write(name, CreateRef(tenant, ref, sha, _))
+      |> result.replace_error(Nil)
     },
     delete_ref: fn(tenant, ref) {
-      run(resolve, fn(tables) {
-        use _ <- result.try(
-          set.delete_key(from: tables.refs, key: #(tenant, ref)),
-        )
-        bag.delete_object(from: tables.refs_index, key: tenant, value: ref)
-      })
+      write(name, DeleteRef(tenant, ref, _))
       |> result.replace_error(Nil)
     },
     get_ref: fn(tenant, ref) {
@@ -204,21 +210,15 @@ fn backend(
       run(resolve, fn(tables) { list_refs(tables, tenant) })
       |> result.replace_error(Nil)
     },
-    create_tenant: fn(name) {
+    create_tenant: fn(tenant_name) {
       let id = store.generate_tenant_id()
       let secret1 = store.generate_tenant_secret()
       let secret2 = store.generate_tenant_secret()
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.insert(into: tables.tenants, key: id, value: #(
-            name,
-            secret1,
-            secret2,
-          ))
-        })
+        write(name, RegisterTenant(id, tenant_name, secret1, secret2, _))
         |> result.replace_error(Nil),
       )
-      Ok(store.TenantWithSecrets(id:, name:, secret1:, secret2:))
+      Ok(store.TenantWithSecrets(id:, name: tenant_name, secret1:, secret2:))
     },
     get_tenant: fn(id) {
       run(resolve, fn(tables) { set.lookup(from: tables.tenants, key: id) })
@@ -232,36 +232,25 @@ fn backend(
     },
     regenerate_tenant_secret: fn(id, slot) {
       let new_secret = store.generate_tenant_secret()
-      run(resolve, fn(tables) {
-        use data <- result.try(set.lookup(from: tables.tenants, key: id))
-        let #(name, secret1, secret2) = data
-        let updated = case slot {
-          store.Slot1 -> #(name, new_secret, secret2)
-          store.Slot2 -> #(name, secret1, new_secret)
-        }
-        set.insert(into: tables.tenants, key: id, value: updated)
-        |> result.map(fn(_) { new_secret })
-      })
+      write(name, RegenerateTenantSecret(id, slot, new_secret, _))
       |> optional
     },
     register_tenant: fn(id, secret) {
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.insert(into: tables.tenants, key: id, value: #(
-            id,
-            secret,
-            store.generate_tenant_secret(),
-          ))
-        })
+        write(name, RegisterTenant(
+          id,
+          id,
+          secret,
+          store.generate_tenant_secret(),
+          _,
+        ))
         |> result.replace_error(Nil),
       )
       Ok(Nil)
     },
     unregister_tenant: fn(id) {
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.delete_key(from: tables.tenants, key: id)
-        })
+        write(name, UnregisterTenant(id, _))
         |> result.replace_error(Nil),
       )
       Ok(Nil)
@@ -285,14 +274,7 @@ fn backend(
     },
     put_admin_user: fn(user) {
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.insert(into: tables.admin_users, key: user.id, value: #(
-            user.github_username,
-            user.display_name,
-            user.email,
-            user.created_at,
-          ))
-        })
+        write(name, PutAdminUser(user, _))
         |> result.replace_error(Nil),
       )
       Ok(Nil)
@@ -311,13 +293,7 @@ fn backend(
     },
     put_admin_session: fn(session) {
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.insert(into: tables.admin_sessions, key: session.id, value: #(
-            session.user_id,
-            session.created_at,
-            session.expires_at,
-          ))
-        })
+        write(name, PutAdminSession(session, _))
         |> result.replace_error(Nil),
       )
       Ok(Nil)
@@ -334,14 +310,108 @@ fn backend(
     },
     delete_admin_session: fn(id) {
       use Nil <- result.try(
-        run(resolve, fn(tables) {
-          set.delete_key(from: tables.admin_sessions, key: id)
-        })
+        write(name, DeleteAdminSession(id, _))
         |> result.replace_error(Nil),
       )
       Ok(Nil)
     },
   )
+}
+
+fn handle(tables: Tables, message: Message) -> actor.Next(Tables, Message) {
+  case message {
+    Ping(reply) -> process.send(reply, Nil)
+    PutRef(tenant, ref, sha, reply) -> {
+      let written = {
+        use Nil <- result.try(set.insert(tables.refs, #(tenant, ref), sha))
+        bag.insert(tables.refs_index, tenant, ref)
+      }
+      process.send(reply, written)
+    }
+    CreateRef(tenant, ref, sha, reply) -> {
+      let created = case set.insert_new(tables.refs, #(tenant, ref), sha) {
+        Ok(Nil) ->
+          bag.insert(tables.refs_index, tenant, ref)
+          |> result.map(fn(_) { True })
+        Error(shelf.KeyAlreadyPresent) -> Ok(False)
+        Error(error) -> Error(error)
+      }
+      process.send(reply, created)
+    }
+    DeleteRef(tenant, ref, reply) -> {
+      let deleted = {
+        use Nil <- result.try(set.delete_key(tables.refs, #(tenant, ref)))
+        bag.delete_object(tables.refs_index, tenant, ref)
+      }
+      process.send(reply, deleted)
+    }
+    RegisterTenant(id, name, secret1, secret2, reply) ->
+      process.send(
+        reply,
+        set.insert(tables.tenants, id, #(name, secret1, secret2)),
+      )
+    RegenerateTenantSecret(id, slot, new_secret, reply) -> {
+      let rotated = {
+        use data <- result.try(set.lookup(tables.tenants, id))
+        let #(name, secret1, secret2) = data
+        let updated = case slot {
+          store.Slot1 -> #(name, new_secret, secret2)
+          store.Slot2 -> #(name, secret1, new_secret)
+        }
+        set.insert(tables.tenants, id, updated)
+        |> result.map(fn(_) { new_secret })
+      }
+      process.send(reply, rotated)
+    }
+    UnregisterTenant(id, reply) ->
+      process.send(reply, set.delete_key(tables.tenants, id))
+    PutAdminUser(user, reply) ->
+      process.send(
+        reply,
+        set.insert(tables.admin_users, user.id, #(
+          user.github_username,
+          user.display_name,
+          user.email,
+          user.created_at,
+        )),
+      )
+    PutAdminSession(session, reply) ->
+      process.send(
+        reply,
+        set.insert(tables.admin_sessions, session.id, #(
+          session.user_id,
+          session.created_at,
+          session.expires_at,
+        )),
+      )
+    DeleteAdminSession(id, reply) ->
+      process.send(reply, set.delete_key(tables.admin_sessions, id))
+  }
+  actor.continue(tables)
+}
+
+fn write(
+  name: process.Name(Message),
+  make: fn(process.Subject(Result(a, shelf.ShelfError))) -> Message,
+) -> Result(a, shelf.ShelfError) {
+  write_attempt(name, make, retry_attempts)
+}
+
+fn write_attempt(
+  name: process.Name(Message),
+  make: fn(process.Subject(Result(a, shelf.ShelfError))) -> Message,
+  attempts: Int,
+) -> Result(a, shelf.ShelfError) {
+  case safe_call.call(process.named_subject(name), 5000, make) {
+    Ok(result) -> result
+    // Unavailable means nothing was sent. Never replay a dispatched mutation,
+    // including a partial ref/index write, timeout, or owner exit.
+    Error(safe_call.Unavailable) if attempts > 0 -> {
+      process.sleep(retry_delay_ms)
+      write_attempt(name, make, attempts - 1)
+    }
+    Error(_) -> Error(shelf.TableClosed)
+  }
 }
 
 fn run(
@@ -415,79 +485,6 @@ fn list_refs(
       }
     })
   })
-}
-
-fn create_ref(
-  resolve: fn() -> Result(Tables, Nil),
-  tenant: String,
-  ref: String,
-  sha: String,
-  created: Bool,
-  attempts: Int,
-) -> Result(Bool, Nil) {
-  case resolve() {
-    Error(Nil) -> retry_create_ref(resolve, tenant, ref, sha, created, attempts)
-    Ok(tables) ->
-      case set.insert_new(into: tables.refs, key: #(tenant, ref), value: sha) {
-        Ok(Nil) ->
-          index_created_ref(resolve, tables, tenant, ref, sha, True, attempts)
-        Error(shelf.KeyAlreadyPresent) if created ->
-          case set.lookup(from: tables.refs, key: #(tenant, ref)) {
-            Ok(existing) if existing == sha ->
-              index_created_ref(
-                resolve,
-                tables,
-                tenant,
-                ref,
-                sha,
-                True,
-                attempts,
-              )
-            Ok(_) -> Ok(False)
-            Error(shelf.TableClosed) ->
-              retry_create_ref(resolve, tenant, ref, sha, True, attempts)
-            Error(_) -> Error(Nil)
-          }
-        Error(shelf.KeyAlreadyPresent) -> Ok(False)
-        Error(shelf.TableClosed) ->
-          retry_create_ref(resolve, tenant, ref, sha, True, attempts)
-        Error(_) -> Error(Nil)
-      }
-  }
-}
-
-fn index_created_ref(
-  resolve: fn() -> Result(Tables, Nil),
-  tables: Tables,
-  tenant: String,
-  ref: String,
-  sha: String,
-  created: Bool,
-  attempts: Int,
-) -> Result(Bool, Nil) {
-  case bag.insert(into: tables.refs_index, key: tenant, value: ref) {
-    Ok(Nil) -> Ok(created)
-    Error(shelf.TableClosed) ->
-      retry_create_ref(resolve, tenant, ref, sha, created, attempts)
-    Error(_) -> Error(Nil)
-  }
-}
-
-fn retry_create_ref(
-  resolve: fn() -> Result(Tables, Nil),
-  tenant: String,
-  ref: String,
-  sha: String,
-  created: Bool,
-  attempts: Int,
-) -> Result(Bool, Nil) {
-  case attempts <= 0 {
-    True -> Error(Nil)
-    False -> {
-      process.sleep(retry_delay_ms)
-      create_ref(resolve, tenant, ref, sha, created, attempts - 1)
-    }
-  }
 }
 
 fn open_tables(data_directory: String) -> Result(Tables, shelf.ShelfError) {
@@ -586,7 +583,6 @@ fn open(
     shelf.config(name: name, path: path, base_directory: data_directory)
     |> shelf.write_mode(mode: shelf.WriteThrough)
   set.open_config(config: config, key: key, value: value)
-  |> result.map(make_table_public)
 }
 
 /// Fill missing ref-index entries from the authoritative refs table.
@@ -594,18 +590,16 @@ fn open(
 /// This repairs both a missing pre-index file and a partially written index.
 /// Document ops no longer need a shared index because they live in `document_store`.
 fn backfill_indexes(tables: Tables) -> Result(Nil, shelf.ShelfError) {
-  use ref_count <- result.try(set.size(of: tables.refs))
-  use ref_index_count <- result.try(bag.size(of: tables.refs_index))
-  case ref_index_count < ref_count {
-    True -> {
-      use refs <- result.try(set.to_list(from: tables.refs))
-      list.try_each(refs, fn(entry) {
-        let #(#(tenant, ref), _sha) = entry
-        bag.insert(into: tables.refs_index, key: tenant, value: ref)
-      })
+  use refs <- result.try(set.to_list(from: tables.refs))
+  use indexed <- result.try(bag.to_list(from: tables.refs_index))
+  let indexed = gleam_set.from_list(indexed)
+  list.try_each(refs, fn(entry) {
+    let #(#(tenant, ref), _sha) = entry
+    case gleam_set.contains(indexed, #(tenant, ref)) {
+      True -> Ok(Nil)
+      False -> bag.insert(into: tables.refs_index, key: tenant, value: ref)
     }
-    False -> Ok(Nil)
-  }
+  })
 }
 
 fn close_tables(tables: Tables) -> Nil {
@@ -628,7 +622,6 @@ fn open_bag(
     shelf.config(name: name, path: path, base_directory: data_directory)
     |> shelf.write_mode(mode: shelf.WriteThrough)
   bag.open_config(config: config, key: key, value: value)
-  |> result.map(make_bag_public)
 }
 
 fn string_pair_key() -> decode.Decoder(#(String, String)) {
@@ -661,14 +654,6 @@ fn admin_session_value() -> decode.Decoder(#(String, Int, Int)) {
 
 @external(erlang, "floodgate_shelf_ffi", "ensure_dir")
 fn ensure_directory(directory: String) -> Result(Nil, String)
-
-@external(erlang, "floodgate_shelf_ffi", "make_table_public")
-fn make_table_public(table: PSet(k, v)) -> PSet(k, v)
-
-/// The same FFI: it reads the table type back from `ets:info`, and `PBag` has
-/// the identical record layout to `PSet`, so a bag stays a bag.
-@external(erlang, "floodgate_shelf_ffi", "make_table_public")
-fn make_bag_public(table: PBag(k, v)) -> PBag(k, v)
 
 @external(erlang, "floodgate_shelf_ffi", "publish_tables")
 fn publish_tables(name: process.Name(Message), tables: Tables) -> Nil

@@ -5,7 +5,48 @@ import floodgate/shelf_store
 import floodgate/store
 import gleam/bit_array
 import gleam/crypto
+import gleam/list
 import gleeunit/should
+import shared_store_test_support as shared
+
+pub fn concurrent_admin_updates_agree_with_reopened_storage_test() -> Nil {
+  use backend, name, directory <- shared.with_store
+  let first = admin_auth.new_admin_user("shared", "first", "First", "", 1)
+  let second = admin_auth.new_admin_user("shared", "second", "Second", "", 2)
+  let session = admin_auth.new_admin_session("shared", 1, 60)
+  let changed_session = admin_auth.AdminSession(..session, expires_at: 120)
+  list.range(1, 20)
+  |> list.each(fn(_) {
+    let #(left, right) =
+      shared.concurrently(fn() { store.put_admin_user(backend, first) }, fn() {
+        store.put_admin_user(backend, second)
+      })
+    left |> should.equal(Ok(Nil))
+    right |> should.equal(Ok(Nil))
+    let #(left, right) =
+      shared.concurrently(
+        fn() { store.put_admin_session(backend, session) },
+        fn() { store.put_admin_session(backend, changed_session) },
+      )
+    left |> should.equal(Ok(Nil))
+    right |> should.equal(Ok(Nil))
+    let user = store.get_admin_user(backend, first.id) |> should.be_ok
+    [first, second] |> list.contains(user) |> should.be_true
+    let saved_session =
+      store.get_admin_session(backend, session.id) |> should.be_ok
+    [session, changed_session]
+    |> list.contains(saved_session)
+    |> should.be_true
+    shared.restart(name, directory)
+    store.get_admin_user(backend, first.id) |> should.equal(Ok(user))
+    store.get_admin_session(backend, session.id)
+    |> should.equal(Ok(saved_session))
+  })
+  store.delete_admin_session(backend, session.id) |> should.equal(Ok(Nil))
+  shared.restart(name, directory)
+  store.get_admin_session(backend, session.id)
+  |> should.equal(Error(store.NotFound))
+}
 
 /// A fresh, unique on-disk data directory so each run starts from empty DETS —
 /// see `tenant_store_test.unique_dir` for why.

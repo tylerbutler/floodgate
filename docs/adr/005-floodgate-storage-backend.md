@@ -1,8 +1,8 @@
-# ADR-005: Floodgate storage — shelf WriteThrough with a lifecycle owner
+# ADR-005: Floodgate storage — shelf WriteThrough with table owners
 
 - **Status:** Accepted
 - **Date:** 2026-07-14
-- **Updated:** 2026-08-10
+- **Updated:** 2026-12-04
 - **Related:** [ADR-001](https://github.com/tylerbutler/levee/blob/main/docs/adr/001-ets-public-access.md) (public ETS access),
   [ADR-004](004-coexisting-client-stacks.md) (Levee and Floodgate are decoupled,
   independently supported server stacks)
@@ -22,48 +22,56 @@ Two existing constraints shaped the design:
   Floodgate storage must not couple into `levee_storage`.
 - Floodgate models storage as a **value** — `store.Backend`, a record of
   closures — deliberately "not a process-global selection" (per `store.gleam`).
-  Storage operations must not be serialized through one global mailbox.
+  Document operations must not be serialized through one global mailbox.
+  Shared refs, tenant credentials, and admin records need a single writer.
 
 ## Decision
 
 1. **Floodgate uses shelf as separate code.** `floodgate/shelf_store.gleam` is
-   its own `store.Backend` implementation over five shelf `PSet` tables, keeping
+   its own `store.Backend` implementation over shared shelf tables, keeping
    Floodgate's topic/tenant key model and the existing closure seam. It does not
    wire into `levee_storage` and does not introduce a shared storage library.
 
-2. **Storage stays a value; table ownership is supervised.** A lifecycle-only
+2. **Storage stays a value; table ownership is supervised.** A shared
    owner opens the shelf tables and publishes the current handles through a
    named public ETS registry. `store.Backend` closures resolve that registry on
-   each operation, so the same value survives an owner restart. Reads and writes
-   still execute directly in session actors and REST handler processes; the
-   owner is not an operation-serving storage actor or serialization point.
+   each read, so the same value survives an owner restart. Shared mutations
+   resolve the owner's name and run in its mailbox. Document data has separate
+   owners and files as described in [ADR-010](010-per-document-storage.md).
 
-3. **Public tables via Floodgate's own FFI.** shelf creates `protected` tables;
-   `floodgate_shelf_ffi:make_table_public/1` swaps each to `public`. This
-   mirrors ADR-001's approach for `levee_storage` but is an **independent copy**
-   — Floodgate does not share levee's `storage_ffi_helpers`.
+3. **Protected shared tables.** The shared `refs`, `refs_index`, `tenants`,
+   `admin_users`, and `admin_sessions` tables retain shelf's owner-only writes.
+   Reads stay direct ETS lookups. The shared owner serializes the full mutation,
+   including tenant lookup plus secret replacement and ref plus index writes.
+   This replaces the original public-table decision for these shared tables.
 
-4. **WriteThrough, not WriteBack.** The lifecycle owner has no periodic save
+4. **WriteThrough, not WriteBack.** The owner has no periodic save
    loop. Tables open in `WriteThrough` mode so every write reaches DETS
    immediately and can be reloaded when the owner restarts.
 
-## Why this is acceptable
+## Guarantees and limits
 
-- **Per-document write ordering already exists.** As in ADR-001, the single
-  writer for a document's data is its session actor, which serializes that
-  document's operations. Public tables + direct writes are therefore safe;
-  writes to different documents/tenants touch different keys and ETS guarantees
-  per-operation atomicity.
+- **Shared read-modify-write operations are serialized.** Concurrent creates
+  for one ref cannot both succeed. An existing ref conflicts even when its SHA
+  matches. Rotating different secret slots retains both replacements, and
+  rotation cannot restore a tenant removed by an earlier deletion.
 - **Decoupled per ADR-004.** No shared code or deployment coupling with
   `levee_storage`; the two stacks independently depend on shelf.
-- **Durable with no crash window.** WriteThrough persists every write, so
-  Floodgate does not risk losing recent writes on a hard crash (which WriteBack
-  would, since recent writes would live only in ETS until the next flush).
+- **Ordered persistence, not transactions.** WriteThrough updates DETS before
+  ETS. A single owner prevents concurrent writers from reversing those orders.
+  Ref and index updates are separate writes: an error can leave the first
+  persisted without the second. The caller receives an error, not success.
+  Readers can observe intermediate state; this is not cross-table isolation
+  or a guarantee against storage-device failure.
 - **Restartable handles.** The registry is named after the owner's existing
   `process.Name`, so it costs no new dynamic atom and is recreated under the
-  same name after a crash. Calls retry a missing registry or `TableClosed` for
-  five seconds, then fail loudly rather than returning absent data or apparent
-  write success.
+  same name after a crash. Reads retry missing handles or `TableClosed` for
+  five seconds. Writes retry only when no request was sent. A dispatched write
+  is never replayed after a timeout, owner exit, or storage error, because it
+  may have partially persisted.
+- **Ref-index recovery checks membership.** Startup inserts an index entry for
+  every persisted ref, regardless of table counts. Stale index entries cannot
+  hide missing entries, and list reads skip entries whose ref is absent.
 
 ## Consequences
 
@@ -80,10 +88,10 @@ Two existing constraints shaped the design:
 
 ## Known risks
 
-1. **Fragile FFI.** `make_table_public` reaches into shelf's opaque `PSet`
-   tuple to swap the ETS reference — the same fragility as ADR-001, tracked in
-   [shelf#49](https://github.com/tylerbutler/shelf/issues/49). If shelf adds a
-   configurable access mode, this workaround can be removed.
+1. **Partial persistence.** A failed write can have changed durable state.
+   Callers must inspect current state before deciding whether to submit another
+   mutation. Restart repairs missing ref-index entries, not arbitrary disk
+   corruption or multi-table transactions.
 2. **Bounded recovery window.** Reopening large DETS tables may take longer than
    five seconds. A call that outlasts the recovery window fails its caller
    rather than blocking forever or returning a false default.
@@ -110,10 +118,10 @@ dependency to govern.
 The way to reclaim memory-speed, batched writes: an owner process holds the
 tables and flushes ETS→DETS periodically and on shutdown (mirroring
 `GleamETS`'s 30s `:periodic_save` + `terminate`). **Rejected for now** — it adds
-a save loop for a throughput problem we do not have yet, and routes every
-operation through a serialization point the session layer already provides.
-The lifecycle-only owner selected above does not have that cost. A WriteBack
-actor remains the future upgrade path if writes become disk-bound; it trades a
+a save loop for a throughput problem we do not have yet. Shared writes use
+an owner mailbox for correctness without changing the persistence mode;
+document data does not pass through that mailbox. A WriteBack
+actor remains a possible upgrade path if writes become disk-bound; it trades a
 small crash-durability window for write throughput.
 
 ## Follow-ups
