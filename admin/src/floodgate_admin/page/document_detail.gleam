@@ -99,10 +99,10 @@ pub fn init(tenant_id: String, document_id: String) -> Model {
     sequence_input: "",
     jump_target: None,
     summaries: [],
-    summaries_loading: False,
+    summaries_loading: True,
     summaries_error: None,
     references: [],
-    references_loading: False,
+    references_loading: True,
     references_error: None,
     git_view: GitNone,
     git_loading: False,
@@ -121,6 +121,7 @@ pub type Message {
   // Data loaded
   DocumentLoaded(api.DocumentDetailResponse)
   DocumentLoadError(String)
+  DocumentNotFound
   DeltasLoaded(List(api.DeltaItem))
   DeltasLoadError(String)
   SummariesLoaded(List(api.SummaryItem))
@@ -245,6 +246,8 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       effect.none(),
     )
 
+    DocumentNotFound -> #(Model(..model, state: NotFound), effect.none())
+
     DocumentLoadError(error) -> #(
       Model(..model, state: LoadFailed(error)),
       effect.none(),
@@ -366,10 +369,11 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
 
     ViewBlob(sha) ->
       case model.git_loading {
-        True -> #(model, effect.none())
+        True -> #(Model(..model, active_tab: GitTab), effect.none())
         False -> #(
           Model(
             ..model,
+            active_tab: GitTab,
             git_view: GitBlobView(sha, None),
             git_loading: True,
             git_error: None,
@@ -380,10 +384,11 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
 
     ViewTree(sha) ->
       case model.git_loading {
-        True -> #(model, effect.none())
+        True -> #(Model(..model, active_tab: GitTab), effect.none())
         False -> #(
           Model(
             ..model,
+            active_tab: GitTab,
             git_view: GitTreeView(sha, None),
             git_loading: True,
             git_error: None,
@@ -394,10 +399,11 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
 
     ViewCommit(sha) ->
       case model.git_loading {
-        True -> #(model, effect.none())
+        True -> #(Model(..model, active_tab: GitTab), effect.none())
         False -> #(
           Model(
             ..model,
+            active_tab: GitTab,
             git_view: GitCommitView(sha, None),
             git_loading: True,
             git_error: None,

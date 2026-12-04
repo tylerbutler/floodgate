@@ -201,6 +201,13 @@ APIs. Saved inspector links show an unsupported-state page without making
 inspector requests. Email/password forms stay hidden unless `/api/auth/config`
 explicitly returns `"password_auth": true`; a failed probe keeps them disabled.
 
+An unauthenticated first visit opens sign-in without a session-expired warning.
+If an active session expires, the UI asks you to sign in again and retains the
+return route. Legacy `?token=` links remove the token from the current browser
+history entry before the session check. Late API responses cannot replace a
+newer page or session. A failed logout keeps local credentials and shows an error;
+retry logout to confirm that the server session has ended.
+
 For `FloodgateClient`, use the HTTP(S) server origin for both `httpUrl` and
 `socketUrl`, such as `https://your-floodgate.example`. Socket.IO connects through
 `/socket.io/`; the Phoenix Channels endpoint at `/socket` is a separate transport,

@@ -2,9 +2,18 @@ import { Some, None } from "../gleam_stdlib/gleam/option.mjs";
 
 const TOKEN_KEY = "floodgate_admin:session_token";
 
-export function get_query_param(name) {
+export function take_query_param(name) {
   const parameters = new URLSearchParams(window.location.search);
   const value = parameters.get(name);
+  if (parameters.has(name)) {
+    parameters.delete(name);
+    const query = parameters.toString();
+    window.history.replaceState(
+      window.history.state,
+      "",
+      window.location.pathname + (query ? `?${query}` : "") + window.location.hash,
+    );
+  }
   if (value) {
     return new Some(value);
   }
