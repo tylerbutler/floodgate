@@ -1,5 +1,6 @@
 //// Floodgate dashboard page component.
 
+import floodgate_admin/router
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -127,12 +128,15 @@ fn view_tenant_preview(tenants: List(Tenant)) -> Element(Message) {
       [attribute.class("tenant-list")],
       list.map(preview, fn(tenant) {
         html.li([attribute.class("tenant-item")], [
-          html.a([attribute.href("/admin/tenants/" <> tenant.id)], [
-            html.text(tenant.name),
-            html.span([attribute.class("tenant-id-small")], [
-              html.text(" (" <> tenant.id <> ")"),
-            ]),
-          ]),
+          html.a(
+            [attribute.href(router.to_path(router.TenantDetail(tenant.id)))],
+            [
+              html.text(tenant.name),
+              html.span([attribute.class("tenant-id-small")], [
+                html.text(" (" <> tenant.id <> ")"),
+              ]),
+            ],
+          ),
         ])
       }),
     ),

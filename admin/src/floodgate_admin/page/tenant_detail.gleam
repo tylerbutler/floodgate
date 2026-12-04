@@ -1,9 +1,10 @@
 //// Floodgate tenant detail with dual secret display and per-slot rotation.
 
 import floodgate_admin/api.{type SecretSlot, Primary, Standby}
-import gleam/int
+import gleam/json
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import gleam/uri
 import lustre/attribute
 import lustre/effect.{type Effect}
 import lustre/element.{type Element}
@@ -59,7 +60,6 @@ pub type Model {
     delete_state: DeleteState,
     pending_regenerate: Option(SecretSlot),
     pending_delete: Bool,
-    document_count: Option(Int),
     copy_state: CopyState,
   )
 }
@@ -78,7 +78,6 @@ pub fn init(tenant_id: String) -> Model {
     delete_state: DeleteHidden,
     pending_regenerate: None,
     pending_delete: False,
-    document_count: None,
     copy_state: CopyIdle,
   )
 }
@@ -184,10 +183,6 @@ pub fn get_pending_delete(model: Model) -> Bool {
 
 pub fn set_delete_error(model: Model, error: String) -> Model {
   Model(..model, delete_state: DeleteError(error))
-}
-
-pub fn set_document_count(model: Model, count: Int) -> Model {
-  Model(..model, document_count: Some(count))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -445,51 +440,40 @@ fn view_info(model: Model) -> Element(Message) {
     ]),
     html.div([attribute.class("detail-row")], [
       html.span([attribute.class("detail-label")], [html.text("Documents")]),
-      html.a(
-        [
-          attribute.class("btn btn-secondary btn-sm"),
-          attribute.href("/admin/tenants/" <> model.tenant_id <> "/documents"),
-        ],
-        [
-          html.text(case model.document_count {
-            Some(count) -> "View Documents (" <> int.to_string(count) <> ")"
-            None -> "View Documents"
-          }),
-        ],
-      ),
+      html.span([attribute.class("detail-value")], [
+        html.text(
+          "Inspector unavailable: this server does not support document inspection.",
+        ),
+      ]),
     ]),
   ])
 }
 
-fn derive_socket_url(http_url: String) -> String {
-  case string.starts_with(http_url, "https://") {
-    True -> "wss://" <> string.drop_start(http_url, 8) <> "/socket"
-    False ->
-      case string.starts_with(http_url, "http://") {
-        True -> "ws://" <> string.drop_start(http_url, 7) <> "/socket"
-        False -> "ws://" <> http_url <> "/socket"
-      }
-  }
-}
-
 fn view_connection_urls(model: Model) -> Element(Message) {
   let origin = api.get_origin()
-  let socket_url = derive_socket_url(origin)
   let token_mint_url =
-    origin <> "/api/tenants/" <> model.tenant_id <> "/token-mint"
+    origin
+    <> "/api/tenants/"
+    <> uri.percent_encode(model.tenant_id)
+    <> "/token-mint"
 
   html.div([attribute.class("card")], [
     html.h2([], [html.text("Connection URLs")]),
     html.p([attribute.class("form-help")], [
-      html.text("Use these URLs to connect client applications to this tenant."),
+      html.text(
+        "FloodgateClient uses the HTTP(S) base URL for both HTTP and Socket.IO. "
+        <> "It connects through /socket.io/, not the Phoenix /socket endpoint.",
+      ),
     ]),
     html.div([attribute.class("detail-row")], [
       html.span([attribute.class("detail-label")], [html.text("HTTP URL")]),
       html.code([attribute.class("detail-value")], [html.text(origin)]),
     ]),
     html.div([attribute.class("detail-row")], [
-      html.span([attribute.class("detail-label")], [html.text("WebSocket URL")]),
-      html.code([attribute.class("detail-value")], [html.text(socket_url)]),
+      html.span([attribute.class("detail-label")], [
+        html.text("Socket.IO base URL"),
+      ]),
+      html.code([attribute.class("detail-value")], [html.text(origin)]),
     ]),
     html.div([attribute.class("detail-row")], [
       html.span([attribute.class("detail-label")], [html.text("Token Mint")]),
@@ -503,15 +487,15 @@ fn view_connection_urls(model: Model) -> Element(Message) {
             "import { FloodgateClient } from \"@tylerbu/floodgate-client\";\n\n"
             <> "const client = new FloodgateClient({\n"
             <> "  connection: {\n"
-            <> "    httpUrl: \""
-            <> origin
-            <> "\",\n"
-            <> "    socketUrl: \""
-            <> socket_url
-            <> "\",\n"
-            <> "    tenantId: \""
-            <> model.tenant_id
-            <> "\",\n"
+            <> "    httpUrl: "
+            <> json.to_string(json.string(origin))
+            <> ",\n"
+            <> "    socketUrl: "
+            <> json.to_string(json.string(origin))
+            <> ",\n"
+            <> "    tenantId: "
+            <> json.to_string(json.string(model.tenant_id))
+            <> ",\n"
             <> "    tokenProvider,\n"
             <> "    user,\n"
             <> "  }\n"

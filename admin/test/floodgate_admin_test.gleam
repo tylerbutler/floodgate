@@ -75,6 +75,28 @@ pub fn to_path_tenant_detail_test() -> Nil {
   |> should.equal("/admin/tenants/tenant-123")
 }
 
+pub fn route_path_data_round_trips_once_test() -> Nil {
+  let tenant = "tenant /?#%2F"
+  let document = "doc /?#%25"
+  let encoded_tenant = "tenant%20%2F%3F%23%252F"
+  let encoded_document = "doc%20%2F%3F%23%2525"
+  let tenant_path = "/admin/tenants/" <> encoded_tenant
+  list.each(
+    [
+      #(router.TenantDetail(tenant), tenant_path),
+      #(router.DocumentList(tenant), tenant_path <> "/documents"),
+      #(
+        router.DocumentDetail(tenant, document),
+        tenant_path <> "/documents/" <> encoded_document,
+      ),
+    ],
+    fn(example) {
+      router.to_path(example.0) |> should.equal(example.1)
+      router.parse(uri_from_path(example.1)) |> should.equal(example.0)
+    },
+  )
+}
+
 pub fn parse_tenant_new_route_test() -> Nil {
   let uri = uri_from_path("/admin/tenants/new")
   router.parse(uri)

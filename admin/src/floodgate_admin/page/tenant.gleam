@@ -1,5 +1,6 @@
 //// Floodgate tenant list page.
 
+import floodgate_admin/router
 import gleam/int
 import gleam/list
 import gleam/string
@@ -205,14 +206,21 @@ fn view_content(model: Model) -> Element(Message) {
                   [attribute.class("tenant-list")],
                   list.map(rows, fn(tenant) {
                     html.li([attribute.class("tenant-row")], [
-                      html.a([attribute.href("/admin/tenants/" <> tenant.id)], [
-                        html.span([attribute.class("tenant-name")], [
-                          html.text(tenant.name),
-                        ]),
-                        html.span([attribute.class("tenant-id")], [
-                          html.text(tenant.id),
-                        ]),
-                      ]),
+                      html.a(
+                        [
+                          attribute.href(
+                            router.to_path(router.TenantDetail(tenant.id)),
+                          ),
+                        ],
+                        [
+                          html.span([attribute.class("tenant-name")], [
+                            html.text(tenant.name),
+                          ]),
+                          html.span([attribute.class("tenant-id")], [
+                            html.text(tenant.id),
+                          ]),
+                        ],
+                      ),
                     ])
                   }),
                 )

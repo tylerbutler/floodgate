@@ -75,7 +75,8 @@ pub type User {
   User(id: String, email: String, display_name: String)
 }
 
-fn init(_flags: Nil) -> #(Model, Effect(Message)) {
+@internal
+pub fn init(_flags: Nil) -> #(Model, Effect(Message)) {
   // Restore a bearer token when present. Floodgate also uses an HttpOnly
   // session cookie, so without a token we probe `/api/auth/me` without an
   // Authorization header and let the browser send that cookie.
@@ -111,7 +112,7 @@ fn init(_flags: Nil) -> #(Model, Effect(Message)) {
       route: initial_route,
       user: None,
       session_token: session_token,
-      password_authentication: True,
+      password_authentication: False,
       login: login.init(),
       register: register.init(),
       dashboard: dashboard.init(),
@@ -165,8 +166,6 @@ pub type Message {
     Result(api.RegenerateResponse, api.ApiError),
   )
   DeleteTenantResponse(Result(api.DeleteResponse, api.ApiError))
-  // Tenant document count (for tenant detail page)
-  TenantDocumentCountResponse(Result(api.DocumentListResponse, api.ApiError))
   // Document admin API responses
   DocumentListResponse(Result(api.DocumentListResponse, api.ApiError))
   DocumentDetailResponse(Result(api.DocumentDetailResponse, api.ApiError))
@@ -206,38 +205,13 @@ fn load_for_route(route: Route, token: String) -> Effect(Message) {
   case route {
     router.Dashboard -> api.list_tenants(token, DashboardTenantsResponse)
     router.Tenants -> api.list_tenants(token, TenantsResponse)
-    router.TenantDetail(id) ->
-      effect.batch([
-        api.get_tenant(token, id, GetTenantResponse),
-        api.list_documents(token, id, TenantDocumentCountResponse),
-      ])
-    router.DocumentList(tenant_id) ->
-      api.list_documents(token, tenant_id, DocumentListResponse)
-    router.DocumentDetail(tenant_id, document_id) ->
-      effect.batch([
-        api.get_document(token, tenant_id, document_id, DocumentDetailResponse),
-        api.get_document_deltas(
-          token,
-          tenant_id,
-          document_id,
-          -1,
-          document_detail.page_size,
-          DocumentDeltasResponse,
-        ),
-        api.get_document_summaries(
-          token,
-          tenant_id,
-          document_id,
-          DocumentSummariesResponse,
-        ),
-        api.get_document_references(
-          token,
-          tenant_id,
-          DocumentReferencesResponse,
-        ),
-      ])
-    router.Login | router.Register | router.TenantNew | router.NotFound ->
-      effect.none()
+    router.TenantDetail(id) -> api.get_tenant(token, id, GetTenantResponse)
+    router.DocumentList(_)
+    | router.DocumentDetail(_, _)
+    | router.Login
+    | router.Register
+    | router.TenantNew
+    | router.NotFound -> effect.none()
   }
 }
 
@@ -368,7 +342,8 @@ fn enter_session(
 // Update
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
+@internal
+pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
   case message {
     OnRouteChange(route) -> {
       // Redirect to login if not authenticated and trying to access protected route
@@ -417,6 +392,11 @@ fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         effect.from(fn(_dispatch) { do_navigate_to("/auth/github") }),
       )
     }
+
+    LoginMessage(_) | RegisterMessage(_) if !model.password_authentication -> #(
+      model,
+      effect.none(),
+    )
 
     LoginMessage(login_message) -> {
       let #(login_model, login_effect) =
@@ -649,8 +629,28 @@ fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       )
     }
 
-    // Keep password auth enabled if this optional capability probe fails.
-    AuthenticationConfigResponse(Error(_)) -> #(model, effect.none())
+    AuthenticationConfigResponse(Error(error)) -> {
+      let route = case model.route {
+        router.Register -> router.Login
+        _ -> model.route
+      }
+      #(
+        Model(
+          ..model,
+          password_authentication: False,
+          route: route,
+          login: login.set_error(
+            model.login,
+            "Couldn't check authentication options. Password sign-in is unavailable. "
+              <> api.error_message(error),
+          ),
+        ),
+        case route != model.route {
+          True -> modem.push(router.to_path(route), None, None)
+          False -> effect.none()
+        },
+      )
+    }
 
     LogoutResponse(_) -> {
       clear_token()
@@ -732,7 +732,11 @@ fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         )
       #(
         model,
-        modem.push("/admin/tenants/" <> tenant_with_secrets.id, None, None),
+        modem.push(
+          router.to_path(router.TenantDetail(tenant_with_secrets.id)),
+          None,
+          None,
+        ),
       )
     }
 
@@ -816,115 +820,8 @@ fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       #(Model(..model, tenant_detail: detail_model), effect.none())
     }
 
-    // Document list page messages
-    DocumentListMessage(document_list_message) -> {
-      let #(document_list_model, document_list_effect) =
-        document_list.update(model.document_list, document_list_message)
-      let mapped_effect = effect.map(document_list_effect, DocumentListMessage)
-
-      case document_list_message {
-        document_list.Retry ->
-          case model.session_token {
-            Some(token) -> #(
-              Model(..model, document_list: document_list_model),
-              api.list_documents(
-                token,
-                document_list_model.tenant_id,
-                DocumentListResponse,
-              ),
-            )
-            None -> #(
-              Model(..model, document_list: document_list_model),
-              mapped_effect,
-            )
-          }
-        document_list.DocumentsLoaded(_)
-        | document_list.LoadError(_)
-        | document_list.UpdateSearch(_)
-        | document_list.UpdateSort(_) -> #(
-          Model(..model, document_list: document_list_model),
-          mapped_effect,
-        )
-      }
-    }
-
-    // Document detail page messages
-    DocumentDetailMessage(document_detail_message) -> {
-      let #(document_detail_model, document_detail_effect) =
-        document_detail.update(model.document_detail, document_detail_message)
-      let mapped_effect =
-        effect.map(document_detail_effect, DocumentDetailMessage)
-
-      // Handle pending actions that need API calls
-      let api_effect = case model.session_token {
-        Some(token) -> {
-          let tenant_id = document_detail_model.tenant_id
-          let document_id = document_detail_model.document_id
-
-          // Only the idle-to-loading transition starts a request. Other page
-          // messages cannot duplicate a request that is already in flight.
-          let deltas_effect = case
-            model.document_detail.deltas_loading,
-            document_detail_model.deltas_loading
-          {
-            False, True ->
-              api.get_document_deltas(
-                token,
-                tenant_id,
-                document_id,
-                document_detail_model.deltas_from,
-                document_detail.page_size,
-                DocumentDeltasResponse,
-              )
-            False, False | True, False | True, True -> effect.none()
-          }
-
-          let git_effect = case
-            model.document_detail.git_loading,
-            document_detail_model.git_loading
-          {
-            False, True ->
-              case document_detail_model.git_view {
-                document_detail.GitBlobView(sha, None) ->
-                  api.get_admin_blob(token, tenant_id, sha, GitBlobResponse)
-                document_detail.GitTreeView(sha, None) ->
-                  api.get_admin_tree(
-                    token,
-                    tenant_id,
-                    sha,
-                    False,
-                    GitTreeResponse,
-                  )
-                document_detail.GitCommitView(sha, None) ->
-                  api.get_admin_commit(token, tenant_id, sha, GitCommitResponse)
-                document_detail.GitNone
-                | document_detail.GitBlobView(_, Some(_))
-                | document_detail.GitTreeView(_, Some(_))
-                | document_detail.GitCommitView(_, Some(_)) -> effect.none()
-              }
-            False, False | True, False | True, True -> effect.none()
-          }
-
-          effect.batch([deltas_effect, git_effect])
-        }
-        None -> effect.none()
-      }
-
-      #(
-        Model(..model, document_detail: document_detail_model),
-        effect.batch([mapped_effect, api_effect]),
-      )
-    }
-
-    // Tenant document count response (for tenant detail page)
-    TenantDocumentCountResponse(Ok(response)) -> {
-      let count = list.length(response.documents)
-      let detail_model =
-        tenant_detail.set_document_count(model.tenant_detail, count)
-      #(Model(..model, tenant_detail: detail_model), effect.none())
-    }
-
-    TenantDocumentCountResponse(Error(_)) -> #(model, effect.none())
+    // The server does not implement the document/git inspector API.
+    DocumentListMessage(_) | DocumentDetailMessage(_) -> #(model, effect.none())
 
     // Document list API response
     DocumentListResponse(Ok(response)) -> {
@@ -1115,7 +1012,8 @@ fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
 // View
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn view(model: Model) -> Element(Message) {
+@internal
+pub fn view(model: Model) -> Element(Message) {
   html.div([attribute.class("app")], [
     view_route_announcer(model.route),
     view_content(model),
@@ -1191,23 +1089,8 @@ fn view_content(model: Model) -> Element(Message) {
         ),
       )
 
-    router.DocumentList(_tenant_id) ->
-      view_authenticated_layout(
-        model,
-        element.map(
-          document_list.view(model.document_list),
-          DocumentListMessage,
-        ),
-      )
-
-    router.DocumentDetail(_tenant_id, _document_id) ->
-      view_authenticated_layout(
-        model,
-        element.map(
-          document_detail.view(model.document_detail),
-          DocumentDetailMessage,
-        ),
-      )
+    router.DocumentList(tenant_id) | router.DocumentDetail(tenant_id, _) ->
+      view_authenticated_layout(model, view_inspector_unavailable(tenant_id))
 
     router.NotFound -> view_not_found()
   }
@@ -1311,6 +1194,21 @@ fn view_not_found() -> Element(Message) {
     html.h1([], [html.text("404 - Not Found")]),
     html.p([], [html.text("The page you're looking for doesn't exist.")]),
     html.a([attribute.href("/admin/login")], [html.text("Go to Login")]),
+  ])
+}
+
+fn view_inspector_unavailable(tenant_id: String) -> Element(Message) {
+  html.div([attribute.class("page empty-state card")], [
+    html.h1([], [html.text("Document inspector unavailable")]),
+    html.p([], [
+      html.text(
+        "This server does not support the document and Git inspector APIs. "
+        <> "Tenant management is still available.",
+      ),
+    ]),
+    html.a([attribute.href(router.to_path(router.TenantDetail(tenant_id)))], [
+      html.text("Back to Tenant"),
+    ]),
   ])
 }
 

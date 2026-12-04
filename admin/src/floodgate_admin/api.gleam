@@ -12,6 +12,7 @@ import gleam/javascript/promise
 import gleam/json
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/uri
 import lustre/effect.{type Effect}
 
 @external(javascript, "../floodgate_admin_ffi.mjs", "get_origin")
@@ -207,7 +208,7 @@ fn handle_response(
 
 /// Get the backend's supported authentication methods.
 ///
-/// Keep password auth enabled if this optional capability probe fails.
+/// Password auth stays disabled unless this probe explicitly enables it.
 pub fn get_authentication_configuration(
   on_response: fn(Result(AuthenticationConfig, ApiError)) -> message,
 ) -> Effect(message) {
@@ -390,7 +391,7 @@ pub fn get_tenant(
   on_response: fn(Result(TenantWithSecrets, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id,
+    api_base <> "/tenants/" <> uri.percent_encode(tenant_id),
     Some(token),
     create_tenant_response_decoder(),
     on_response,
@@ -424,7 +425,7 @@ pub fn regenerate_secret(
   let url =
     api_base
     <> "/tenants/"
-    <> tenant_id
+    <> uri.percent_encode(tenant_id)
     <> "/secrets/"
     <> secret_slot_to_path(slot)
 
@@ -444,7 +445,7 @@ pub fn delete_tenant(
   on_response: fn(Result(DeleteResponse, ApiError)) -> message,
 ) -> Effect(message) {
   delete_json(
-    api_base <> "/tenants/" <> tenant_id,
+    api_base <> "/tenants/" <> uri.percent_encode(tenant_id),
     Some(token),
     delete_response_decoder(),
     on_response,
@@ -717,7 +718,7 @@ pub fn list_documents(
   on_response: fn(Result(DocumentListResponse, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id <> "/documents",
+    api_base <> "/tenants/" <> uri.percent_encode(tenant_id) <> "/documents",
     Some(token),
     document_list_response_decoder(),
     on_response,
@@ -731,7 +732,11 @@ pub fn get_document(
   on_response: fn(Result(DocumentDetailResponse, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id <> "/documents/" <> document_id,
+    api_base
+      <> "/tenants/"
+      <> uri.percent_encode(tenant_id)
+      <> "/documents/"
+      <> uri.percent_encode(document_id),
     Some(token),
     document_detail_response_decoder(),
     on_response,
@@ -749,9 +754,9 @@ pub fn get_document_deltas(
   get_json(
     api_base
       <> "/tenants/"
-      <> tenant_id
+      <> uri.percent_encode(tenant_id)
       <> "/documents/"
-      <> document_id
+      <> uri.percent_encode(document_id)
       <> "/deltas?from="
       <> int.to_string(from)
       <> "&limit="
@@ -771,9 +776,9 @@ pub fn get_document_summaries(
   get_json(
     api_base
       <> "/tenants/"
-      <> tenant_id
+      <> uri.percent_encode(tenant_id)
       <> "/documents/"
-      <> document_id
+      <> uri.percent_encode(document_id)
       <> "/summaries",
     Some(token),
     summary_list_response_decoder(),
@@ -787,7 +792,7 @@ pub fn get_document_references(
   on_response: fn(Result(ReferenceListResponse, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id <> "/refs",
+    api_base <> "/tenants/" <> uri.percent_encode(tenant_id) <> "/refs",
     Some(token),
     reference_list_response_decoder(),
     on_response,
@@ -801,7 +806,11 @@ pub fn get_admin_blob(
   on_response: fn(Result(GitBlobResponse, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id <> "/git/blobs/" <> sha,
+    api_base
+      <> "/tenants/"
+      <> uri.percent_encode(tenant_id)
+      <> "/git/blobs/"
+      <> uri.percent_encode(sha),
     Some(token),
     git_blob_response_decoder(),
     on_response,
@@ -818,9 +827,9 @@ pub fn get_admin_tree(
   let url =
     api_base
     <> "/tenants/"
-    <> tenant_id
+    <> uri.percent_encode(tenant_id)
     <> "/git/trees/"
-    <> sha
+    <> uri.percent_encode(sha)
     <> case recursive {
       True -> "?recursive=1"
       False -> ""
@@ -835,7 +844,11 @@ pub fn get_admin_commit(
   on_response: fn(Result(GitCommitResponse, ApiError)) -> message,
 ) -> Effect(message) {
   get_json(
-    api_base <> "/tenants/" <> tenant_id <> "/git/commits/" <> sha,
+    api_base
+      <> "/tenants/"
+      <> uri.percent_encode(tenant_id)
+      <> "/git/commits/"
+      <> uri.percent_encode(sha),
     Some(token),
     git_commit_response_decoder(),
     on_response,

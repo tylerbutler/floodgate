@@ -1,5 +1,6 @@
 //// Floodgate document list for a tenant.
 
+import floodgate_admin/router
 import gleam/int
 import gleam/list
 import gleam/string
@@ -158,7 +159,7 @@ pub fn view(model: Model) -> Element(Message) {
         html.a(
           [
             attribute.class("back-link"),
-            attribute.href("/admin/tenants/" <> model.tenant_id),
+            attribute.href(router.to_path(router.TenantDetail(model.tenant_id))),
           ],
           [
             html.text("Back to Tenant"),
@@ -300,7 +301,7 @@ fn view_document_row(model: Model, document: Document) -> Element(Message) {
     html.a(
       [
         attribute.href(
-          "/admin/tenants/" <> model.tenant_id <> "/documents/" <> document.id,
+          router.to_path(router.DocumentDetail(model.tenant_id, document.id)),
         ),
       ],
       [
