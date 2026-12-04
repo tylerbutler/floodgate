@@ -21,7 +21,9 @@
 //// DETS file per document — see `floodgate/document_store` for why, and for the
 //// ownership and lifetime rules that come with it.
 
-import floodgate/admin_auth.{AdminSession, AdminUser}
+import floodgate/admin_auth.{
+  type AdminSession, type AdminUser, AdminSession, AdminUser,
+}
 import floodgate/document_store.{type DocumentStore}
 import floodgate/safe_call
 import floodgate/store
