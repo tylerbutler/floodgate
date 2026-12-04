@@ -327,11 +327,10 @@ fn http_authorization(document_id: String) -> String {
       now.0,
       3600,
     )
-  "Basic "
-  <> {
-    "http-body:"
-    <> token |> bit_array.from_string |> bit_array.base64_encode(True)
-  }
+  let credentials =
+    bit_array.from_string("http-body:" <> token)
+    |> bit_array.base64_encode(True)
+  "Basic " <> credentials
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
