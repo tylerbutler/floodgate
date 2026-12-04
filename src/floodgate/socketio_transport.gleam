@@ -5,6 +5,8 @@
 //// registration, frame decoding, and runtime-triggered closes. This module
 //// adds the Engine.IO opening packet, namespace connect acknowledgment, and
 //// server ping timer required by Socket.IO.
+//// Timer ticks are separate from budgeted Beryl writes. Failed writes stop
+//// the connection so Mist releases its Beryl registration and admission slot.
 
 import beryl.{type Sockets}
 import beryl/transport
@@ -17,7 +19,7 @@ import gleam/crypto
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
-import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -30,11 +32,18 @@ const ping_interval_ms = 10_000
 
 const ping_timeout_ms = 20_000
 
-type ConnectionState {
+@internal
+pub type Message {
+  Beryl(server.SendRequest)
+  PingTick
+}
+
+@internal
+pub opaque type ConnectionState {
   ConnectionState(
     runtime: server.ConnectionState,
     socket_id: String,
-    ping_subject: Subject(server.SendRequest),
+    ping_subject: Subject(Message),
     last_inbound_ms: Int,
   )
 }
@@ -117,35 +126,58 @@ fn on_init(
   permit: transport.ConnectionPermit,
   config: server.TransportConfig(Connection),
   telemetry: transport.Telemetry,
-) -> #(ConnectionState, Option(process.Selector(server.SendRequest))) {
+) -> #(ConnectionState, Option(process.Selector(Message))) {
   let socket_id = generate_socket_id()
-  let ping_subject = process.new_subject()
-  let selector =
-    process.new_selector()
-    |> process.select(ping_subject)
   let #(runtime, selector) =
     server.init_connection(
       sockets: sockets,
       seed: server.connect_seed(request, metadata),
       connection_permit: permit,
-      base_selector: selector,
+      base_selector: process.new_selector(),
       config: config,
       force_close: fn() { force_close(connection) },
       logger_name: "floodgate.socketio",
       telemetry: telemetry,
       codec: Some(fluid_codec.server_codec()),
     )
-  let _ =
+  initialize(
+    runtime,
+    socket_id,
+    selector,
+    connection,
+    transport.max_inbound_frame_bytes(sockets),
+  )
+}
+
+/// Complete transport setup after Beryl admission.
+@internal
+pub fn initialize(
+  runtime: server.ConnectionState,
+  socket_id: String,
+  selector: process.Selector(server.SendRequest),
+  connection: WebsocketConnection,
+  max_payload: Int,
+) -> #(ConnectionState, Option(process.Selector(Message))) {
+  let ping_subject = process.new_subject()
+  let selector =
+    selector
+    |> process.map_selector(Beryl)
+    |> process.select(ping_subject)
+  case
     mist.send_text_frame(
       connection,
       socketio.encode_open(
         socket_id,
         ping_interval_ms,
         ping_timeout_ms,
-        transport.max_inbound_frame_bytes(sockets),
+        max_payload,
       ),
     )
-  schedule_ping(ping_subject)
+  {
+    Ok(Nil) -> schedule_ping(ping_subject)
+    // Mist's initializer cannot return Stop; deliver it through its selector.
+    Error(_) -> process.send(ping_subject, Beryl(server.Close))
+  }
   #(
     ConnectionState(
       runtime: runtime,
@@ -157,29 +189,33 @@ fn on_init(
   )
 }
 
-fn on_message(
+@internal
+pub fn on_message(
   state: ConnectionState,
-  message: mist.WebsocketMessage(server.SendRequest),
+  message: mist.WebsocketMessage(Message),
   connection: WebsocketConnection,
-) -> mist.Next(ConnectionState, server.SendRequest) {
+) -> mist.Next(ConnectionState, Message) {
   case message {
     mist.Text(text) -> {
       let state = ConnectionState(..state, last_inbound_ms: now_ms())
-      case socket_ping_ack_id(text) {
-        Some(id) ->
-          handle_control_frame(connection, state, text, "43" <> id <> "[]")
-        None ->
-          case text == socketio.socket_connect_prefix {
-            True ->
-              handle_control_frame(
-                connection,
-                state,
-                text,
-                socketio.encode_connect_ack(state.socket_id),
-              )
-            False ->
-              resume(state, server.handle_text_frame(state.runtime, text))
+      case server.handle_text_frame(state.runtime, text) {
+        server.Stop -> mist.stop()
+        server.Continue(runtime) -> {
+          let state = ConnectionState(..state, runtime: runtime)
+          case socket_ping_ack_id(text) {
+            Some(id) -> send_text(connection, state, "43" <> id <> "[]")
+            None ->
+              case text == socketio.socket_connect_prefix {
+                True ->
+                  send_text(
+                    connection,
+                    state,
+                    socketio.encode_connect_ack(state.socket_id),
+                  )
+                False -> mist.continue(state)
+              }
           }
+        }
       }
     }
     mist.Binary(data) ->
@@ -188,8 +224,8 @@ fn on_message(
         server.handle_binary_frame(state.runtime, data),
       )
     mist.Closed | mist.Shutdown -> mist.stop()
-    mist.Custom(server.Close) -> mist.stop()
-    mist.Custom(server.SendBinary(data, bytes)) ->
+    mist.Custom(Beryl(server.Close)) -> mist.stop()
+    mist.Custom(Beryl(server.SendBinary(data, bytes))) ->
       resume(
         state,
         server.finish_outbound_write(
@@ -201,27 +237,28 @@ fn on_message(
             }),
         ),
       )
-    mist.Custom(server.SendText(text, bytes)) ->
-      case text == socketio.engine_ping() {
+    mist.Custom(Beryl(server.SendText(text, bytes))) ->
+      resume(
+        state,
+        server.finish_outbound_write(
+          state.runtime,
+          bytes,
+          mist.send_text_frame(connection, text)
+            |> result.map_error(fn(reason) {
+              server.WriteFailed(glisten_socket.reason_to_string(reason))
+            }),
+        ),
+      )
+    mist.Custom(PingTick) ->
+      case pong_overdue(state) {
+        True -> mist.stop()
         False ->
-          resume(
-            state,
-            server.finish_outbound_write(
-              state.runtime,
-              bytes,
-              mist.send_text_frame(connection, text)
-                |> result.map_error(fn(reason) {
-                  server.WriteFailed(glisten_socket.reason_to_string(reason))
-                }),
-            ),
-          )
-        True ->
-          case pong_overdue(state) {
-            True -> mist.stop()
-            False -> {
+          case mist.send_text_frame(connection, socketio.engine_ping()) {
+            Ok(Nil) -> {
               schedule_ping(state.ping_subject)
-              send_text(connection, state, text)
+              mist.continue(state)
             }
+            Error(_) -> mist.stop()
           }
       }
   }
@@ -238,42 +275,36 @@ fn force_close(
   }
 }
 
-fn handle_control_frame(
-  connection: WebsocketConnection,
-  state: ConnectionState,
-  frame: String,
-  response: String,
-) -> mist.Next(ConnectionState, server.SendRequest) {
-  case server.handle_text_frame(state.runtime, frame) {
-    server.Continue(runtime) ->
-      send_text(
-        connection,
-        ConnectionState(..state, runtime: runtime),
-        response,
-      )
-    server.Stop -> mist.stop()
-  }
-}
-
 fn socket_ping_ack_id(text: String) -> Option(String) {
-  case string.starts_with(text, "42") && string.contains(text, "[\"ping\"") {
-    False -> None
-    True ->
-      case string.split(string.drop_start(text, 2), "[") {
-        [id, ..] if id != "" ->
-          case int.parse(id) {
-            Ok(_) -> Some(id)
-            Error(_) -> None
+  case text {
+    "42" <> rest ->
+      case string.split_once(rest, "[") {
+        Ok(#(id, payload)) if id != "" ->
+          case
+            list.all(string.to_graphemes(id), fn(digit) {
+              list.contains(
+                ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+                digit,
+              )
+            })
+          {
+            False -> None
+            True ->
+              case socketio.classify("42[" <> payload) {
+                socketio.FluidEvent("ping", _) -> Some(id)
+                _ -> None
+              }
           }
         _ -> None
       }
+    _ -> None
   }
 }
 
 fn resume(
   state: ConnectionState,
   outcome: server.FrameDisposition,
-) -> mist.Next(ConnectionState, server.SendRequest) {
+) -> mist.Next(ConnectionState, Message) {
   case outcome {
     server.Continue(runtime) ->
       mist.continue(ConnectionState(..state, runtime: runtime))
@@ -285,23 +316,20 @@ fn send_text(
   connection: WebsocketConnection,
   state: ConnectionState,
   text: String,
-) -> mist.Next(ConnectionState, server.SendRequest) {
-  mist.send_text_frame(connection, text)
-  |> result.replace(mist.continue(state))
-  |> result.unwrap(mist.continue(state))
+) -> mist.Next(ConnectionState, Message) {
+  case mist.send_text_frame(connection, text) {
+    Ok(Nil) -> mist.continue(state)
+    Error(_) -> mist.stop()
+  }
 }
 
-fn on_close(state: ConnectionState) -> Nil {
+@internal
+pub fn on_close(state: ConnectionState) -> Nil {
   server.close_connection(state.runtime)
 }
 
-fn schedule_ping(subject: Subject(server.SendRequest)) -> Nil {
-  let _ =
-    process.send_after(
-      subject,
-      ping_interval_ms,
-      server.SendText(socketio.engine_ping(), bytes: 0),
-    )
+fn schedule_ping(subject: Subject(Message)) -> Nil {
+  let _ = process.send_after(subject, ping_interval_ms, PingTick)
   Nil
 }
 
