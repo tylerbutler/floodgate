@@ -49,14 +49,12 @@ export class FloodgateUrlResolver implements IUrlResolver {
 		relativeUrl: string,
 	): Promise<string> {
 		return relativeUrl.length > 0
-			? `${resolvedUrl.url.replace(TRAILING_SLASH, "")}/${relativeUrl}`
+			? `${resolvedUrl.url.replace(TRAILING_SLASH, "")}/${relativeUrl.replace(/^\/+/, "")}`
 			: resolvedUrl.url;
 	}
 
 	public createCreateNewRequest(): IRequest {
-		const httpUrl = normalizeBaseUrl(this.connection.httpUrl, "httpUrl");
-		const tenantId = this.connection.tenantId ?? DEFAULT_TENANT_ID;
-		return { url: `${httpUrl}/${tenantId}/new` };
+		return this.createRequestForDocument("new");
 	}
 
 	public createRequestForDocument(documentId: string): IRequest {
@@ -65,20 +63,16 @@ export class FloodgateUrlResolver implements IUrlResolver {
 	}
 
 	private documentIdFromUrl(value: string): string {
-		if (!(value.includes("/") || value.includes(":"))) {
-			return value;
-		}
-
 		const path =
 			value.startsWith("http://") || value.startsWith("https://")
 				? new URL(value).pathname
-				: value;
+				: (value.split(/[?#]/, 1)[0] ?? "");
 		const segments = path.split("/").filter((segment) => segment.length > 0);
 		const documentId = segments.at(-1);
 		if (documentId === undefined || documentId.length === 0) {
 			throw new Error(`Unable to resolve Floodgate document URL: ${value}`);
 		}
-		return documentId;
+		return decodeURIComponent(documentId);
 	}
 }
 
@@ -96,17 +90,22 @@ export function createFloodgateResolvedUrl(
 	if (tenantId.length === 0) {
 		throw new Error("Floodgate tenantId must not be empty");
 	}
+	if (documentId.length === 0) {
+		throw new Error("Floodgate documentId must not be empty");
+	}
+	const tenantSegment = encodeURIComponent(tenantId);
+	const documentSegment = encodeURIComponent(documentId);
 
 	return {
 		type: "fluid",
 		id: documentId,
-		url: `${httpUrl}/${tenantId}/${documentId}`,
+		url: `${httpUrl}/${tenantSegment}/${documentSegment}`,
 		tokens: {},
 		endpoints: {
 			ordererUrl: httpUrl,
-			deltaStorageUrl: `${httpUrl}/documents/${tenantId}/${documentId}/deltas`,
+			deltaStorageUrl: `${httpUrl}/documents/${tenantSegment}/${documentSegment}/deltas`,
 			deltaStreamUrl: socketUrl,
-			storageUrl: `${httpUrl}/repos/${tenantId}`,
+			storageUrl: `${httpUrl}/repos/${tenantSegment}`,
 		},
 	};
 }

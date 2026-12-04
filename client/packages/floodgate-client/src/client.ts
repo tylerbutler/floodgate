@@ -177,14 +177,17 @@ export class FloodgateClient {
 	}
 }
 
-function createFloodgateAudienceMember(client: IClient): FloodgateMember {
+/** @internal */
+export function createFloodgateAudienceMember(
+	client: IClient,
+): FloodgateMember {
 	const user = client.user as Partial<FloodgateUser>;
-	if (typeof user.id !== "string" || typeof user.name !== "string") {
-		throw new Error('Specified user was not of type "FloodgateUser".');
+	if (typeof user.id !== "string" || user.id.length === 0) {
+		throw new Error("Specified user must have a nonempty string id.");
 	}
 	return {
 		id: user.id,
-		name: user.name,
+		name: typeof user.name === "string" ? user.name : user.id,
 		connections: [],
 	};
 }

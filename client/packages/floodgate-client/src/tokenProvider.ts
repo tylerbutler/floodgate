@@ -22,8 +22,9 @@ export interface FloodgateIdentity {
  *
  * @remarks
  * Caches tokens until one minute before server-reported expiry and honors the
- * Routerlicious `refresh` flag. After the first successful fetch the resolved
- * user identity is available via {@link RemoteFloodgateTokenProvider.resolvedUser}.
+ * Routerlicious `refresh` flag. Concurrent calls for the same tenant and
+ * document share one pending request, including refresh calls. Failed requests
+ * clear the resolved identity and can be retried on the next call.
  *
  * @example
  * ```typescript
@@ -46,6 +47,7 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		string,
 		{ token: string; expiresAt: number }
 	>();
+	private readonly inFlight = new Map<string, Promise<ITokenResponse>>();
 	private _resolvedUser: FloodgateIdentity | undefined;
 
 	/**
@@ -76,7 +78,7 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		return this.fetchToken(tenantId, documentId, refresh);
 	}
 
-	/** User identity returned by the server, available after the first successful fetch. */
+	/** Last validated server identity; undefined before a successful fetch or after a failure. */
 	public get resolvedUser(): FloodgateIdentity | undefined {
 		return this._resolvedUser;
 	}
@@ -107,7 +109,13 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		documentId: string,
 		refresh?: boolean,
 	): Promise<ITokenResponse> {
-		const cacheKey = `${tenantId}:${documentId}`;
+		const cacheKey = JSON.stringify([tenantId, documentId]);
+		this.pruneExpiredTokens();
+
+		const pending = this.inFlight.get(cacheKey);
+		if (pending !== undefined) {
+			return pending;
+		}
 
 		if (!refresh) {
 			const cached = this.cache.get(cacheKey);
@@ -116,6 +124,33 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 			}
 		}
 
+		this.cache.delete(cacheKey);
+		const request = this.requestToken(tenantId, documentId, cacheKey)
+			.catch((error: unknown) => {
+				this._resolvedUser = undefined;
+				throw error;
+			})
+			.finally(() => {
+				this.inFlight.delete(cacheKey);
+			});
+		this.inFlight.set(cacheKey, request);
+		return request;
+	}
+
+	private pruneExpiredTokens(): void {
+		const now = Date.now();
+		for (const [key, cached] of this.cache) {
+			if (cached.expiresAt <= now) {
+				this.cache.delete(key);
+			}
+		}
+	}
+
+	private async requestToken(
+		tenantId: string,
+		documentId: string,
+		cacheKey: string,
+	): Promise<ITokenResponse> {
 		const response = await fetch(this.tokenEndpoint, {
 			method: "POST",
 			headers: {
@@ -130,10 +165,6 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 				`Floodgate token-mint request failed: ${response.status} ${response.statusText}`,
 			);
 		}
-
-		// Clear stale resolved identity before validating the new payload.
-		// If any validation below throws, _resolvedUser remains undefined.
-		this._resolvedUser = undefined;
 
 		const data = (await response.json()) as Record<string, unknown>;
 
@@ -173,10 +204,11 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		// All validations passed — apply state atomically
 		const jwt = data["jwt"];
 		this._resolvedUser = newUser;
-		this.cache.set(cacheKey, {
-			token: jwt,
-			expiresAt: Date.now() + rawExpiresIn * 1000 - 60_000,
-		});
+		this.pruneExpiredTokens();
+		const expiresAt = Date.now() + rawExpiresIn * 1000 - 60_000;
+		if (expiresAt > Date.now()) {
+			this.cache.set(cacheKey, { token: jwt, expiresAt });
+		}
 
 		return { jwt };
 	}

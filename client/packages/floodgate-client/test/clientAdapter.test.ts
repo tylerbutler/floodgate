@@ -77,6 +77,84 @@ describe("Floodgate client adapter", () => {
 		).toThrow("Floodgate httpUrl must not be empty");
 	});
 
+	it("rejects empty tenant and document IDs", async () => {
+		expect(() =>
+			createFloodgateResolvedUrl(
+				{ httpUrl: "http://localhost:3000", tenantId: "" },
+				"doc",
+			),
+		).toThrow("tenantId must not be empty");
+		expect(() =>
+			createFloodgateResolvedUrl({ httpUrl: "http://localhost:3000" }, ""),
+		).toThrow("documentId must not be empty");
+		const resolver = new FloodgateUrlResolver({
+			httpUrl: "http://localhost:3000",
+		});
+		await expect(resolver.resolve({ url: "?query#fragment" })).rejects.toThrow(
+			"Unable to resolve",
+		);
+	});
+
+	it.each([
+		"/fluid/doc-1?foo=1#section",
+		"doc-1?foo=1",
+		"/fluid/doc-1#section",
+		"http://localhost:3000/fluid/doc-1?foo=1#section",
+	])("strips query and fragment from %s", async (url) => {
+		const resolver = new FloodgateUrlResolver({
+			httpUrl: "http://localhost:3000",
+		});
+		expect((await resolver.resolve({ url })).id).toBe("doc-1");
+	});
+
+	it.each([
+		"doc /?#:%2F",
+		"literal%25",
+		"a/b",
+		"\u6587\u66f8",
+	])("encodes segments once and preserves the logical ID %s on round trips", async (documentId) => {
+		const connection = {
+			httpUrl: "http://localhost:3000",
+			tenantId: "tenant /?#:%2F",
+		};
+		const resolver = new FloodgateUrlResolver(connection);
+		const tenant = encodeURIComponent(connection.tenantId);
+		const document = encodeURIComponent(documentId);
+		const resolved = createFloodgateResolvedUrl(connection, documentId);
+		expect(resolved.id).toBe(documentId);
+		expect(resolved.url).toBe(`${connection.httpUrl}/${tenant}/${document}`);
+		expect(resolved.endpoints["deltaStorageUrl"]).toBe(
+			`${connection.httpUrl}/documents/${tenant}/${document}/deltas`,
+		);
+		expect(resolved.endpoints["storageUrl"]).toBe(
+			`${connection.httpUrl}/repos/${tenant}`,
+		);
+		expect(
+			await resolver.resolve(resolver.createRequestForDocument(documentId)),
+		).toEqual(resolved);
+		expect(
+			(await resolver.resolve(resolver.createCreateNewRequest())).url,
+		).toBe(`${connection.httpUrl}/${tenant}/new`);
+	});
+
+	it.each([
+		"path",
+		"/path",
+		"///path",
+	])("joins relative path %s with one slash", async (relative) => {
+		const resolver = new FloodgateUrlResolver({
+			httpUrl: "http://localhost:3000",
+		});
+		const resolved = createFloodgateResolvedUrl(
+			{ httpUrl: "http://localhost:3000" },
+			"doc",
+		);
+		expect(await resolver.getAbsoluteUrl(resolved, relative)).toBe(
+			`${resolved.url}/path`,
+		);
+		expect(await resolver.getAbsoluteUrl(resolved, "")).toBe(resolved.url);
+	});
+
 	it("resolves create and existing document requests", async () => {
 		const resolver = new FloodgateUrlResolver({
 			httpUrl: "http://localhost:3000/",
