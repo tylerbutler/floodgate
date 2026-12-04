@@ -1,0 +1,3 @@
+package = "floodgate"
+kind = "Fixed"
+body = "Hide unsupported admin document and Git inspectors, keep password forms disabled until the server enables them, and correct client connection URLs and path encoding."

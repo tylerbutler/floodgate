@@ -195,6 +195,18 @@ Users and opaque sessions persist in the selected storage backend. Sessions
 use an HttpOnly, SameSite=Lax cookie, with Secure enabled for HTTPS. OAuth
 state is expiring and single-use.
 
+The admin UI supports tenant management and GitHub OAuth. Document and Git
+inspection are unavailable because the server does not implement those admin
+APIs. Saved inspector links show an unsupported-state page without making
+inspector requests. Email/password forms stay hidden unless `/api/auth/config`
+explicitly returns `"password_auth": true`; a failed probe keeps them disabled.
+
+For `FloodgateClient`, use the HTTP(S) server origin for both `httpUrl` and
+`socketUrl`, such as `https://your-floodgate.example`. Socket.IO connects through
+`/socket.io/`; the Phoenix Channels endpoint at `/socket` is a separate transport,
+not the client's `socketUrl`. The tenant page shows this configuration and a
+token-mint URL with the tenant ID percent-encoded as one path segment.
+
 The repository-level `just build-admin` recipe builds the Floodgate-owned SPA
 from `admin/` and copies it into `priv/static/admin`.
 

@@ -1,5 +1,6 @@
 //// Floodgate document detail with metadata, deltas, summaries, refs, and git objects.
 
+import floodgate_admin/router
 import gleam/dynamic/decode
 import gleam/int
 import gleam/list
@@ -483,7 +484,7 @@ pub fn view(model: Model) -> Element(Message) {
         html.a(
           [
             attribute.class("back-link"),
-            attribute.href("/admin/tenants/" <> model.tenant_id <> "/documents"),
+            attribute.href(router.to_path(router.DocumentList(model.tenant_id))),
           ],
           [html.text("Back to Documents")],
         ),
