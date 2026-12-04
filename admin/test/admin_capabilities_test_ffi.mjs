@@ -349,6 +349,14 @@ export async function navigation_race_checks() {
 }
 
 export async function authentication_race_checks() {
+  await with_environment(async ({ respond }) => {
+    const running = running_app();
+    running.send(new app.OnRouteChange(new router.TenantDetail("expired")));
+    await respond(2, 401, {});
+    await respond(1, 200, { user: user_json });
+    assert.ok(running.model.route instanceof router.Login);
+    assert.ok(running.model.user instanceof None);
+  });
   for (const probe_status of [200, 401]) {
     await with_environment(async ({ storage, respond }) => {
       const running = running_app();

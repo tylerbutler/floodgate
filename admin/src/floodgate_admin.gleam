@@ -55,7 +55,7 @@ pub type Model {
     route: Route,
     user: Option(User),
     session_token: Option(String),
-    // Failed auth attempts must not invalidate requests for the active session.
+    // Logout attempts must not invalidate requests for the active session.
     authentication_revision: Int,
     session_revision: Int,
     page_revision: Int,
@@ -323,6 +323,7 @@ fn expire_session(model: Model) -> #(Model, Effect(Message)) {
       ..model,
       user: None,
       session_token: None,
+      authentication_revision: model.authentication_revision + 1,
       session_revision: model.session_revision + 1,
       route: router.Login,
       login: login_model,
@@ -436,6 +437,7 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
           ..model,
           login: login_model,
           authentication_revision: model.authentication_revision + 1,
+          session_revision: model.session_revision + 1,
         ),
         effect.from(fn(_dispatch) { do_navigate_to("/auth/github") }),
       )
@@ -458,6 +460,7 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
             Model(
               ..model,
               authentication_revision: model.authentication_revision + 1,
+              session_revision: model.session_revision + 1,
             )
           // Start loading and make API call
           let login_model = login.start_loading(login_model)
@@ -489,6 +492,7 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
             Model(
               ..model,
               authentication_revision: model.authentication_revision + 1,
+              session_revision: model.session_revision + 1,
             )
           // Start loading and make API call
           let register_model = register.start_loading(register_model)
