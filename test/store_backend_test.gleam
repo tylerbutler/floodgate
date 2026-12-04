@@ -509,6 +509,7 @@ fn eviction_test_store(
     runtime.named_processes("floodgate_doc_store")
     |> list.filter(fn(pid) { !list.contains(before, pid) })
   let assert [registry] = runtime.owned_tables([owner])
+  process.unlink(owner)
   #(documents, owner, registry)
 }
 
