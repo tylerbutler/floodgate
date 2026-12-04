@@ -87,9 +87,18 @@ const client = new FloodgateClient({
 ```
 
 Tokens are cached until one minute before the server-reported expiry.
-Pass `refresh: true` to `fetchOrdererToken` / `fetchStorageToken` to force
-a new request. After the first successful fetch, `tokenProvider.resolvedUser`
-holds the server-returned user identity.
+Concurrent orderer and storage calls for the same tenant and document share
+one pending request. Expired entries are removed during token requests.
+Pass `true` as the third argument to `fetchOrdererToken` or `fetchStorageToken`
+to bypass the cache. Refresh calls share a pending request for the same tenant
+and document; other calls wait for that request instead of using an old token.
+After a successful fetch, `tokenProvider.resolvedUser` holds the validated
+server-returned identity. A failed request clears that identity and is not
+cached, so the next call can retry. `resolveUser` returns the identity from its
+own mint, even when a request for another document fails at the same time.
+
+Audience members use their `IUser.id` as the display name when the peer does
+not supply a string `name`. Each peer must have a nonempty string `id`.
 
 ## Driver adapter
 
@@ -117,3 +126,12 @@ const resolvedUrl = floodgate.createResolvedUrl("document-id");
 `FloodgateClient` parallels the core `LeveeClient` create/load API where that
 improves portability, while the packages remain independent so each server can
 expose stack-specific capabilities.
+
+Pass logical, unencoded tenant and document IDs to the adapter and
+`createRequestForDocument`. Each ID must be a nonempty URL path segment that
+does not require `encodeURIComponent` encoding. The adapter rejects `.` and
+`..` because URL parsers treat them as path navigation, and rejects IDs such as
+`a/b` and `a%2Fb` because the Routerlicious driver does not decode path
+segments before using them as IDs. When the resolver reads a URL, it ignores
+query strings and fragments and decodes the final path segment once before
+validating it. `getAbsoluteUrl` joins relative paths with one slash.

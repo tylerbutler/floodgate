@@ -35,18 +35,18 @@ function makeRawOkResponse(body: Record<string, unknown>): Response {
 }
 
 describe("RemoteFloodgateTokenProvider", () => {
-	// biome-ignore lint/suspicious/noExplicitAny: mock spy
-	let fetchSpy: ReturnType<typeof vi.fn<any, any>>;
+	let fetchSpy = vi.fn<typeof fetch>();
 
 	beforeEach(() => {
 		fetchSpy = vi
-			.fn()
+			.fn<typeof fetch>()
 			.mockImplementation(() => Promise.resolve(makeOkResponse()));
 		vi.stubGlobal("fetch", fetchSpy);
 	});
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
 	});
 
 	describe("request shape", () => {
@@ -98,6 +98,52 @@ describe("RemoteFloodgateTokenProvider", () => {
 	});
 
 	describe("caching", () => {
+		it("shares an in-flight mint across orderer, storage, and refresh calls", async () => {
+			let respond!: (response: Response) => void;
+			fetchSpy.mockReturnValueOnce(
+				new Promise<Response>((resolve) => {
+					respond = resolve;
+				}),
+			);
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			const orderer = provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID);
+			const storage = provider.fetchStorageToken(TENANT_ID, DOCUMENT_ID);
+			const user = provider.resolveUser(TENANT_ID, DOCUMENT_ID);
+
+			expect(fetchSpy).toHaveBeenCalledOnce();
+			respond(makeOkResponse());
+			expect(await orderer).toEqual(await storage);
+			expect(await user).toEqual(mockUser);
+			expect(provider.resolvedUser).toEqual(mockUser);
+		});
+
+		it("keeps colon-containing tenant/document pairs separate, including in flight", async () => {
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await Promise.all([
+				provider.fetchOrdererToken("a:b", "c"),
+				provider.fetchStorageToken("a", "b:c"),
+			]);
+			await provider.fetchOrdererToken("a:b", "c");
+			await provider.fetchStorageToken("a", "b:c");
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		});
+
+		it("prunes expired tokens for other documents on cache reads and writes", async () => {
+			const now = vi.spyOn(Date, "now").mockReturnValue(0);
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await provider.fetchOrdererToken(TENANT_ID, "old");
+			now.mockReturnValue(1_000);
+			await provider.fetchOrdererToken(TENANT_ID, "live");
+			now.mockReturnValue(3_540_000);
+			await provider.fetchOrdererToken(TENANT_ID, "live");
+			const cache = Reflect.get(provider, "cache") as Map<string, unknown>;
+			expect(cache.size).toBe(1);
+			expect(cache.has(JSON.stringify([TENANT_ID, "old"]))).toBe(false);
+			fetchSpy.mockResolvedValueOnce(makeOkResponse({ expiresIn: 60 }));
+			await provider.fetchOrdererToken(TENANT_ID, "short-lived");
+			expect(cache.size).toBe(1);
+		});
+
 		it("returns the cached token on a second call without re-fetching", async () => {
 			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
 			const first = await provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID);
@@ -137,6 +183,23 @@ describe("RemoteFloodgateTokenProvider", () => {
 	});
 
 	describe("refresh", () => {
+		it("makes cache readers wait for a pending refresh instead of returning the old token", async () => {
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID);
+			let respond!: (response: Response) => void;
+			fetchSpy.mockReturnValueOnce(
+				new Promise<Response>((resolve) => {
+					respond = resolve;
+				}),
+			);
+			const refresh = provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID, true);
+			const storage = provider.fetchStorageToken(TENANT_ID, DOCUMENT_ID);
+			respond(makeOkResponse({ jwt: "refreshed" }));
+			expect(await refresh).toEqual({ jwt: "refreshed" });
+			expect(await storage).toEqual({ jwt: "refreshed" });
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		});
+
 		it("bypasses the orderer token cache when refresh=true", async () => {
 			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
 			await provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID);
@@ -192,6 +255,28 @@ describe("RemoteFloodgateTokenProvider", () => {
 			expect(user).toEqual(mockUser);
 		});
 
+		it("returns the identity from its own mint when another document's mint fails", async () => {
+			const success = new Response();
+			vi.spyOn(success, "json").mockResolvedValue({
+				jwt: "test-jwt-token",
+				expiresIn: 3600,
+				user: mockUser,
+			});
+			const failure = new Response();
+			vi.spyOn(failure, "json").mockResolvedValue({ jwt: "test-jwt-token" });
+			fetchSpy.mockResolvedValueOnce(success).mockResolvedValueOnce(failure);
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await Promise.all([
+				expect(provider.resolveUser(TENANT_ID, DOCUMENT_ID)).resolves.toEqual(
+					mockUser,
+				),
+				expect(
+					provider.fetchStorageToken(TENANT_ID, "another-doc"),
+				).rejects.toThrow("missing required 'user' field"),
+			]);
+			expect(provider.resolvedUser).toBeUndefined();
+		});
+
 		it("resolveUser accepts an optional documentId and defaults to empty string", async () => {
 			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
 			const user = await provider.resolveUser(TENANT_ID);
@@ -216,6 +301,40 @@ describe("RemoteFloodgateTokenProvider", () => {
 	});
 
 	describe("error handling", () => {
+		it.each([
+			"network",
+			"http",
+			"json",
+			"payload",
+		])("shares %s failures, clears stale identity, and retries the next request", async (failure) => {
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID);
+			if (failure === "network") {
+				fetchSpy.mockRejectedValueOnce(new Error("offline"));
+			} else {
+				fetchSpy.mockResolvedValueOnce(
+					failure === "http"
+						? new Response(null, { status: 500 })
+						: failure === "json"
+							? new Response("not json", { status: 200 })
+							: makeOkResponse({ user: undefined }),
+				);
+			}
+			const results = await Promise.allSettled([
+				provider.fetchOrdererToken(TENANT_ID, DOCUMENT_ID, true),
+				provider.fetchStorageToken(TENANT_ID, DOCUMENT_ID),
+			]);
+			expect(results.map((result) => result.status)).toEqual([
+				"rejected",
+				"rejected",
+			]);
+			expect(provider.resolvedUser).toBeUndefined();
+			await expect(
+				provider.fetchStorageToken(TENANT_ID, DOCUMENT_ID),
+			).resolves.toEqual({ jwt: "test-jwt-token" });
+			expect(fetchSpy).toHaveBeenCalledTimes(3);
+		});
+
 		it("throws with status code for a 401 Unauthorized response", async () => {
 			fetchSpy.mockResolvedValueOnce(
 				new Response(JSON.stringify({ error: "unauthorized" }), {

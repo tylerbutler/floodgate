@@ -49,14 +49,12 @@ export class FloodgateUrlResolver implements IUrlResolver {
 		relativeUrl: string,
 	): Promise<string> {
 		return relativeUrl.length > 0
-			? `${resolvedUrl.url.replace(TRAILING_SLASH, "")}/${relativeUrl}`
+			? `${resolvedUrl.url.replace(TRAILING_SLASH, "")}/${relativeUrl.replace(/^\/+/, "")}`
 			: resolvedUrl.url;
 	}
 
 	public createCreateNewRequest(): IRequest {
-		const httpUrl = normalizeBaseUrl(this.connection.httpUrl, "httpUrl");
-		const tenantId = this.connection.tenantId ?? DEFAULT_TENANT_ID;
-		return { url: `${httpUrl}/${tenantId}/new` };
+		return this.createRequestForDocument("new");
 	}
 
 	public createRequestForDocument(documentId: string): IRequest {
@@ -65,20 +63,17 @@ export class FloodgateUrlResolver implements IUrlResolver {
 	}
 
 	private documentIdFromUrl(value: string): string {
-		if (!(value.includes("/") || value.includes(":"))) {
-			return value;
-		}
-
-		const path =
-			value.startsWith("http://") || value.startsWith("https://")
-				? new URL(value).pathname
-				: value;
+		// Read the raw path so URL parsing cannot hide a dot-only document segment.
+		const path = (value.split(/[?#]/, 1)[0] ?? "").replace(
+			/^https?:\/\/[^/]*/i,
+			"",
+		);
 		const segments = path.split("/").filter((segment) => segment.length > 0);
 		const documentId = segments.at(-1);
 		if (documentId === undefined || documentId.length === 0) {
 			throw new Error(`Unable to resolve Floodgate document URL: ${value}`);
 		}
-		return documentId;
+		return decodeURIComponent(documentId);
 	}
 }
 
@@ -93,9 +88,8 @@ export function createFloodgateResolvedUrl(
 	);
 	const tenantId = connection.tenantId ?? DEFAULT_TENANT_ID;
 
-	if (tenantId.length === 0) {
-		throw new Error("Floodgate tenantId must not be empty");
-	}
+	validatePathId(tenantId, "tenantId");
+	validatePathId(documentId, "documentId");
 
 	return {
 		type: "fluid",
@@ -109,6 +103,18 @@ export function createFloodgateResolvedUrl(
 			storageUrl: `${httpUrl}/repos/${tenantId}`,
 		},
 	};
+}
+
+function validatePathId(id: string, field: "tenantId" | "documentId"): void {
+	if (id.length === 0) {
+		throw new Error(`Floodgate ${field} must not be empty`);
+	}
+	// Routerlicious reads these path segments as IDs without decoding them.
+	if (id === "." || id === ".." || /[^A-Za-z0-9._~!'()*-]/.test(id)) {
+		throw new Error(
+			`Floodgate ${field} must be a URL path segment that does not require encoding and is not "." or ".."`,
+		);
+	}
 }
 
 /**
