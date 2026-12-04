@@ -4,16 +4,23 @@ import floodgate/document_state
 import floodgate/git
 import floodgate/initial_summary
 import floodgate/memory_store
+import floodgate/oauth
 import floodgate/session
 import floodgate/store
+import gleam/bit_array
 import gleam/erlang/process
+import gleam/http
+import gleam/http/request
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
+import gleam/time/timestamp
+import gleam/uri
 import gleeunit
 import gleeunit/should
+import mist
 import signet/claims
 import signet/types
 import summary_fixture
@@ -40,6 +47,291 @@ pub fn resolve_port_prefers_port_then_floodgate_port_test() -> Nil {
   floodgate.resolve_port("", "3001") |> should.equal(3001)
   floodgate.resolve_port("", "") |> should.equal(3000)
   floodgate.resolve_port("not-a-port", "") |> should.equal(3000)
+}
+
+pub fn http_private_header_cannot_replace_the_request_body_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  let req =
+    body_request(http.Post, "/documents/http-body", Ok("{\"id\":\"normal\"}"))
+    |> request.set_header("authorization", http_authorization("normal"))
+    |> request.set_header("x-floodgate-restless-body", "{\"id\":\"injected\"}")
+  floodgate.rest(document_session, config, "http://localhost", req).status
+  |> should.equal(201)
+  session.exists(document_session, store.topic("http-body", "normal"))
+  |> should.equal(Ok(True))
+  session.exists(document_session, store.topic("http-body", "injected"))
+  |> should.equal(Ok(False))
+}
+
+pub fn http_restless_preserves_tunneled_auth_and_summary_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  let envelope =
+    uri.to_query([
+      #("method", "post"),
+      #("header", "Authorization:\t" <> http_authorization("tunneled") <> "  "),
+      #("header", "Content-Type:application/json"),
+      #(
+        "body",
+        "{\"id\":\"tunneled\",\"summary\":{\"type\":\"tree\",\"entries\":[]}}",
+      ),
+    ])
+  let req =
+    body_request(http.Post, "/documents/http-body", Ok(envelope))
+    |> request.set_header(
+      "content-type",
+      "application/x-www-form-urlencoded;restless",
+    )
+  floodgate.rest(document_session, config, "http://localhost", req).status
+  |> should.equal(201)
+  let assert Ok(Some(_)) =
+    session.published_summary(
+      document_session,
+      store.topic("http-body", "tunneled"),
+    )
+  list.each(
+    [
+      "/documents/http-body/tunneled",
+      "/documents/http-body/session/tunneled",
+      "/documents/http-body/tunneled/deltas",
+      "/deltas/http-body/tunneled",
+      "/repos/http-body/commits?sha=tunneled",
+      "/repos/http-body/git/refs",
+      "/repos/http-body/git/refs/heads/tunneled",
+    ],
+    fn(path) {
+      let req =
+        body_request(
+          http.Post,
+          path,
+          Ok(
+            uri.to_query([
+              #("method", "get"),
+              #("header", "Authorization:" <> http_authorization("tunneled")),
+            ]),
+          ),
+        )
+        |> request.set_header(
+          "content-type",
+          "application/x-www-form-urlencoded;restless",
+        )
+      floodgate.rest(document_session, config, "http://localhost", req).status
+      |> should.equal(200)
+    },
+  )
+}
+
+pub fn http_restless_requires_the_form_media_type_and_exact_marker_test() -> Nil {
+  list.each(
+    [
+      "application/json;restless",
+      "application/x-www-form-urlencoded;restless-suffix",
+    ],
+    fn(content_type) {
+      let #(document_session, config) = http_body_context()
+      let req =
+        body_request(
+          http.Post,
+          "/documents/http-body",
+          Ok("{\"id\":\"ordinary\"}"),
+        )
+        |> request.set_header("authorization", http_authorization("ordinary"))
+        |> request.set_header("content-type", content_type)
+      floodgate.rest(document_session, config, "http://localhost", req).status
+      |> should.equal(201)
+      session.exists(document_session, store.topic("http-body", "ordinary"))
+      |> should.equal(Ok(True))
+    },
+  )
+}
+
+pub fn http_restless_missing_body_ignores_private_headers_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  let envelope =
+    uri.to_query([
+      #("method", "POST"),
+      #("header", "Authorization:" <> http_authorization("no-body")),
+      #("header", "x-floodgate-restless-body:{\"summary\":{\"type\":\"blob\"}}"),
+    ])
+  let req =
+    body_request(http.Post, "/documents/http-body/no-body", Ok(envelope))
+    |> request.set_header(
+      "content-type",
+      "application/x-www-form-urlencoded;restless",
+    )
+    |> request.set_header(
+      "x-floodgate-restless-body",
+      "{\"summary\":{\"type\":\"blob\"}}",
+    )
+  floodgate.rest(document_session, config, "http://localhost", req).status
+  |> should.equal(201)
+  session.exists(document_session, store.topic("http-body", "no-body"))
+  |> should.equal(Ok(True))
+  session.published_summary(
+    document_session,
+    store.topic("http-body", "no-body"),
+  )
+  |> should.equal(Ok(None))
+}
+
+pub fn http_restless_is_not_applied_outside_supported_fluid_paths_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  list.each(
+    [
+      #(http.Post, "/health", "GET", 404),
+      #(http.Get, "/health", "POST", 200),
+      #(http.Post, "/admin", "GET", 404),
+      #(http.Post, "/api/auth/config", "GET", 404),
+      #(http.Get, "/api/auth/config", "POST", 200),
+      #(http.Get, "/api/tenants", "POST", 401),
+      #(http.Get, "/documents/http-body/doc/unsupported", "POST", 404),
+      #(http.Get, "/repos/http-body/git/unsupported", "POST", 404),
+    ],
+    fn(test_case) {
+      let #(method, path, tunneled_method, status) = test_case
+      let envelope =
+        uri.to_query([
+          #("method", tunneled_method),
+          #("header", "Authorization:Bearer http-admin-key"),
+        ])
+      let req =
+        body_request(method, path, Ok(envelope))
+        |> request.set_header(
+          "content-type",
+          "application/x-www-form-urlencoded;restless",
+        )
+        |> request.map(fn(_) {
+          fn() {
+            // These routes must not consume the envelope at all.
+            panic as "unexpected body read outside Fluid REST routes"
+          }
+        })
+      floodgate.rest(document_session, config, "http://localhost", req).status
+      |> should.equal(status)
+    },
+  )
+}
+
+pub fn http_body_failures_reach_every_body_consumer_without_writes_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  list.each(
+    [
+      #(Error(mist.ExcessBody), 413),
+      #(Ok(<<255>>), 400),
+      #(Error(mist.MalformedBody), 400),
+    ],
+    fn(failure) {
+      let body = floodgate.decode_http_body(failure.0)
+      list.each(
+        [
+          #(http.Post, "/documents/http-body", http_authorization("doc")),
+          #(http.Post, "/documents/http-body/doc", http_authorization("doc")),
+          #(http.Put, "/documents/http-body/doc", http_authorization("doc")),
+          #(http.Post, "/repos/http-body/git/blobs", http_authorization("doc")),
+          #(http.Post, "/repos/http-body/git/trees", http_authorization("doc")),
+          #(
+            http.Post,
+            "/repos/http-body/git/commits",
+            http_authorization("doc"),
+          ),
+          #(http.Post, "/repos/http-body/git/refs", http_authorization("doc")),
+          #(
+            http.Patch,
+            "/repos/http-body/git/refs/heads/generic",
+            http_authorization("doc"),
+          ),
+          #(http.Post, "/api/tenants", "Bearer http-admin-key"),
+          #(
+            http.Post,
+            "/api/tenants/http-body/token-mint",
+            "Bearer http-mint-key",
+          ),
+        ],
+        fn(route) {
+          let req =
+            body_request(route.0, route.1, body)
+            |> request.set_header("authorization", route.2)
+          floodgate.rest(document_session, config, "http://localhost", req).status
+          |> should.equal(failure.1)
+        },
+      )
+      let req =
+        body_request(http.Post, "/documents/http-body", body)
+        |> request.set_header(
+          "content-type",
+          "application/x-www-form-urlencoded;restless",
+        )
+      floodgate.rest(document_session, config, "http://localhost", req).status
+      |> should.equal(failure.1)
+    },
+  )
+  session.cached_documents(document_session) |> should.equal(0)
+  store.has_document(config.storage, store.topic("http-body", "doc"))
+  |> should.equal(Ok(False))
+  store.get_summary(config.storage, store.topic("http-body", "doc"))
+  |> should.equal(Error(store.NotFound))
+  store.list_tenants(config.storage)
+  |> should.equal(Ok([store.TenantInfo("http-body", "http-body")]))
+}
+
+pub fn http_empty_body_remains_distinct_from_failed_reads_test() -> Nil {
+  floodgate.decode_http_body(Ok(<<>>)) |> should.equal(Ok(""))
+  floodgate.decode_http_body(Ok(<<255>>))
+  |> should.equal(Error(floodgate.InvalidUtf8))
+}
+
+fn body_request(
+  method: http.Method,
+  path: String,
+  body: Result(String, floodgate.BodyReadError),
+) -> request.Request(floodgate.HttpBody) {
+  let assert Ok(req) = request.to("http://localhost" <> path)
+  req
+  |> request.set_method(method)
+  |> request.set_body(fn() { body })
+}
+
+fn http_body_context() -> #(session.Session, floodgate.AuthConfig) {
+  let backend = memory_store.new() |> should.be_ok
+  let assert Ok(Nil) =
+    store.ensure_startup_tenant(backend, "http-body", "http-secret")
+  let document_session = session.start_with_backend(backend) |> should.be_ok
+  #(
+    document_session,
+    floodgate.AuthConfig(
+      storage: backend,
+      token_mint_secret: Some("http-mint-key"),
+      token_mint_user_id: "http-user",
+      token_mint_user_name: "HTTP user",
+      admin_key: "http-admin-key",
+      local_admin_bypass: False,
+      github: oauth.GitHubConfig("", "", ""),
+      oauth_state: process.new_subject(),
+      admin_github_users: None,
+      admin_session_ttl_seconds: 3600,
+      admin_static_directory: "priv/http-body-test-no-admin",
+    ),
+  )
+}
+
+fn http_authorization(document_id: String) -> String {
+  let now =
+    timestamp.system_time()
+    |> timestamp.to_unix_seconds_and_nanoseconds
+  let token =
+    auth.mint_token(
+      "http-body",
+      document_id,
+      ["doc:read", "doc:write", "summary:read", "summary:write"],
+      "http-user",
+      "http-secret",
+      now.0,
+      3600,
+    )
+  "Basic "
+  <> {
+    "http-body:"
+    <> token |> bit_array.from_string |> bit_array.base64_encode(True)
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

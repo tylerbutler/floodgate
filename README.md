@@ -298,6 +298,23 @@ POST   /repos/:tenant/git/{blobs,trees,commits}       Create a git object
 GET    /repos/:tenant/git/{blobs,trees,commits}/:sha  Read a git object
 ```
 
+HTTP request bodies are limited to 4,000,000 bytes, independently of the
+WebSocket frame limit. A body that exceeds this limit returns `413`; invalid
+UTF-8 or a malformed body returns `400`. These failures do not create an empty
+document or initial summary.
+
+RestLess form tunneling uses `POST` with
+`Content-Type: application/x-www-form-urlencoded;restless` and applies only to
+the supported `/documents`, `/deltas`, and `/repos` route paths above. The
+envelope can supply the method, repeated `header` fields, and a `body` field.
+Tunneled authorization does not require an additional outer credential. A header's
+value is trimmed after the first colon; a space after the colon is optional.
+An omitted tunneled body is empty. Floodgate does not use
+`x-floodgate-restless-body` as a body source.
+
+RestLess does not rewrite `/admin`, `/api`, `/auth`, `/health`, or unknown
+paths. Those routes keep their normal methods, headers, and body readers.
+
 ### Published summary versions
 
 A version ID is a published commit SHA. Uploading a tree or commit stages

@@ -89,6 +89,16 @@ type TokenMintRequest {
   TokenMintRequest(document_id: String, tenant_id: option.Option(String))
 }
 
+pub type BodyReadError {
+  ExcessBody
+  InvalidUtf8
+  MalformedBody
+}
+
+/// Deferred body read, so routes can authorize before consuming ordinary bodies.
+pub type HttpBody =
+  fn() -> Result(String, BodyReadError)
+
 pub type StorageBackendError {
   UnsupportedStorageBackend(String)
 }
@@ -449,7 +459,12 @@ pub fn serve_with_backend(
           )
           socketio_transport.handler(channels, origin_policy(), fn(req) {
             beryl_mist.upgrade(req, channels, phoenix_transport_config(), fn() {
-              rest(document_session, config, public_url, req)
+              rest(
+                document_session,
+                config,
+                public_url,
+                request.map(req, fn(_) { fn() { read_raw_body(req) } }),
+              )
             })
           })
           |> mist.new
@@ -472,13 +487,14 @@ pub fn serve_with_backend(
 }
 
 // REST: document lifecycle + deltas catch-up + git object storage.
-fn rest(
+/// Handle HTTP routes with a deferred, bounded UTF-8 body reader.
+pub fn rest(
   document_session: session.Session,
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(HttpBody),
 ) -> response.Response(mist.ResponseData) {
-  let req = normalize_restless_request(req)
+  use req <- body_response(normalize_restless_request(req))
   let storage = session.storage(document_session)
   case req.method, request.path_segments(req) {
     // Unauthenticated readiness probe, byte-identical to levee's
@@ -543,7 +559,10 @@ fn rest(
       case authorize_admin(req, config) {
         Error(store.NotFound) -> admin_unauthorized()
         Error(store.Unavailable) -> storage_unavailable()
-        Ok(_) -> tenant_create_response(storage, read_body(req))
+        Ok(_) -> {
+          use body <- body_response(read_body(req))
+          tenant_create_response(storage, body)
+        }
       }
     method, ["api", "tenants", id]
       if method == http.Get || method == http.Delete
@@ -564,7 +583,7 @@ fn rest(
         Ok(_) -> tenant_regenerate_secret_response(storage, id, slot)
       }
     http.Post, ["documents", tenant] -> {
-      let body = read_body(req)
+      use body <- body_response(read_body(req))
       case authorize_tenant_write(req, config, tenant) {
         Error(e) -> auth_error_response(e)
         Ok(_) -> {
@@ -618,14 +637,16 @@ fn rest(
     -> {
       case authorize_write(req, config, tenant, document_id) {
         Error(e) -> auth_error_response(e)
-        Ok(_) ->
+        Ok(_) -> {
+          use body <- body_response(read_body(req))
           create_document(
             document_session,
             tenant,
             document_id,
             public_url,
-            read_body(req),
+            body,
           )
+        }
       }
     }
     http.Get, ["repos", tenant, "commits"] ->
@@ -663,7 +684,7 @@ fn rest(
         // Commits use the token's document; blobs and trees share tenant scope.
         Ok(claims) -> {
           let document_topic = topic(tenant, claims.document_id)
-          let body = read_body(req)
+          use body <- body_response(read_body(req))
           case git.create(storage, document_topic, kind, body) {
             Error(git.InvalidObject) -> bad_request()
             Error(git.ObjectStorageUnavailable) -> storage_unavailable()
@@ -793,7 +814,7 @@ fn rest(
 
 fn token_mint_response(
   config: AuthConfig,
-  req: request.Request(mist.Connection),
+  req: request.Request(HttpBody),
   tenant: String,
 ) -> response.Response(mist.ResponseData) {
   case
@@ -810,8 +831,9 @@ fn token_mint_response(
       // it keeps the opaque rejection rather than levee's auth-plug wording.
       case auth.verify_token_mint_authorization(authorization, mint_secret) {
         Error(_) -> unauthorized()
-        Ok(Nil) ->
-          case decode_token_mint_request(read_body(req)) {
+        Ok(Nil) -> {
+          use body <- body_response(read_body(req))
+          case decode_token_mint_request(body) {
             Error(_) -> bad_request()
             Ok(mint_request) ->
               case mint_request.tenant_id {
@@ -852,6 +874,7 @@ fn token_mint_response(
                 }
               }
           }
+        }
       }
   }
 }
@@ -876,7 +899,7 @@ fn decode_token_mint_request(body: String) -> Result(TokenMintRequest, Nil) {
 /// Returns both active secret slots alongside the header, so callers can
 /// verify against either — see `auth.verify_any` and its `_any` siblings.
 fn tenant_secrets_and_header(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   storage: store.Backend,
   tenant: String,
 ) -> Result(#(String, List(String)), auth.AuthError) {
@@ -895,7 +918,7 @@ fn tenant_secrets_and_header(
 /// Write authorization for `POST /documents/:tenant`, which has no document id
 /// in its path. See `auth.verify_tenant_write_authorization`.
 fn authorize_tenant_write(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
   tenant: String,
 ) -> Result(types.TokenClaims, auth.AuthError) {
@@ -913,7 +936,7 @@ fn authorize_tenant_write(
 }
 
 fn authorize_write(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
   tenant: String,
   document_id: String,
@@ -933,7 +956,7 @@ fn authorize_write(
 }
 
 fn authorize_read(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
   tenant: String,
   document_id: String,
@@ -953,7 +976,7 @@ fn authorize_read(
 }
 
 fn authorize_storage_read(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
   tenant: String,
 ) -> Result(types.TokenClaims, auth.AuthError) {
@@ -971,7 +994,7 @@ fn authorize_storage_read(
 }
 
 fn authorize_storage_write(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
   tenant: String,
 ) -> Result(types.TokenClaims, auth.AuthError) {
@@ -993,7 +1016,7 @@ fn commits_response(
   storage: store.Backend,
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   tenant: String,
 ) -> response.Response(mist.ResponseData) {
   case authorize_storage_read(req, config, tenant) {
@@ -1057,7 +1080,7 @@ fn refs_response(
   storage: store.Backend,
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   tenant: String,
 ) -> response.Response(mist.ResponseData) {
   case authorize_storage_read(req, config, tenant) {
@@ -1108,13 +1131,14 @@ fn create_ref_response(
   document_session: session.Session,
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(HttpBody),
   tenant: String,
 ) -> response.Response(mist.ResponseData) {
   case authorize_storage_write(req, config, tenant) {
     Error(e) -> auth_error_response(e)
-    Ok(claims) ->
-      case git.decode_ref(read_body(req)) {
+    Ok(claims) -> {
+      use body <- body_response(read_body(req))
+      case git.decode_ref(body) {
         Error(_) -> bad_request()
         Ok(ref) -> {
           case
@@ -1137,6 +1161,7 @@ fn create_ref_response(
           }
         }
       }
+    }
   }
 }
 
@@ -1145,7 +1170,7 @@ fn ref_response(
   storage: store.Backend,
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(HttpBody),
   tenant: String,
   ref_parts: List(String),
   method: http.Method,
@@ -1189,33 +1214,38 @@ fn ref_response(
             }
           }
       }
-    http.Patch ->
-      case
-        authorize_storage_write(req, config, tenant),
-        decode_sha(read_body(req))
-      {
-        Error(e), _ -> auth_error_response(e)
-        _, Error(_) -> bad_request()
-        Ok(claims), Ok(sha) ->
-          case
-            session.write_ref(
-              document_session,
-              tenant,
-              claims.document_id,
-              ref,
-              sha,
-              False,
-            )
-          {
-            session.RefUnavailable -> storage_unavailable()
-            session.RefReserved -> reserved_ref_response()
-            session.RefConflict -> conflict()
-            session.RefWritten ->
-              git.ref_response(public_url, tenant, ref, sha)
-              |> json.to_string
-              |> json_response(200)
+    http.Patch -> {
+      let claims = authorize_storage_write(req, config, tenant)
+      let body = read_body(req)
+      case claims {
+        Error(e) -> auth_error_response(e)
+        Ok(claims) -> {
+          use body <- body_response(body)
+          case decode_sha(body) {
+            Error(_) -> bad_request()
+            Ok(sha) ->
+              case
+                session.write_ref(
+                  document_session,
+                  tenant,
+                  claims.document_id,
+                  ref,
+                  sha,
+                  False,
+                )
+              {
+                session.RefUnavailable -> storage_unavailable()
+                session.RefReserved -> reserved_ref_response()
+                session.RefConflict -> conflict()
+                session.RefWritten ->
+                  git.ref_response(public_url, tenant, ref, sha)
+                  |> json.to_string
+                  |> json_response(200)
+              }
           }
+        }
       }
+    }
     http.Post
     | http.Put
     | http.Delete
@@ -1280,7 +1310,7 @@ pub fn is_routerlicious_delta_fetch(
 fn deltas_response(
   document_session: session.Session,
   config: AuthConfig,
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   tenant: String,
   document_id: String,
   levee_envelope_by_default: Bool,
@@ -1510,7 +1540,7 @@ fn storage_unavailable() -> response.Response(mist.ResponseData) {
 /// request, so the tenant management API is opt-in rather than exposed by
 /// default on existing deployments.
 fn authorize_admin(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
 ) -> Result(Nil, store.ReadError) {
   use authorized <- result.try(
@@ -1658,7 +1688,7 @@ const admin_session_cookie_name = "floodgate_admin_session"
 /// The header takes precedence. Invalid credentials return `NotFound`;
 /// storage failures return `Unavailable`.
 pub fn session_user(
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
   config: AuthConfig,
 ) -> Result(admin_auth.AdminUser, store.ReadError) {
   case config.local_admin_bypass {
@@ -1685,7 +1715,7 @@ pub fn session_user(
 
 /// Extract the admin session id from a request: the authorization header
 /// first, falling back to the admin session cookie.
-fn session_token(req: request.Request(mist.Connection)) -> Result(String, Nil) {
+fn session_token(req: request.Request(body)) -> Result(String, Nil) {
   case request.get_header(req, "authorization") {
     Ok(authorization) ->
       auth.extract_token(authorization) |> result.replace_error(Nil)
@@ -1742,7 +1772,7 @@ fn auth_config_response() -> response.Response(mist.ResponseData) {
 
 fn oauth_begin_response(
   config: AuthConfig,
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
 ) -> response.Response(mist.ResponseData) {
   let _ = req
   case oauth.begin_auth(config.github, config.oauth_state, now_seconds()) {
@@ -1763,7 +1793,7 @@ fn oauth_begin_response(
 fn oauth_callback_response(
   config: AuthConfig,
   public_url: String,
-  req: request.Request(mist.Connection),
+  req: request.Request(body),
 ) -> response.Response(mist.ResponseData) {
   let query =
     uri.parse_query(req.query |> option.unwrap("")) |> result.unwrap([])
@@ -2169,61 +2199,116 @@ fn now_seconds() -> Int {
   |> fn(value) { value.0 }
 }
 
-fn read_body(req: request.Request(mist.Connection)) -> String {
-  case request.get_header(req, "x-floodgate-restless-body") {
-    Ok(body) -> body
-    Error(_) -> read_raw_body(req)
-  }
+fn read_body(req: request.Request(HttpBody)) -> Result(String, BodyReadError) {
+  req.body()
 }
 
 fn normalize_restless_request(
-  req: request.Request(mist.Connection),
-) -> request.Request(mist.Connection) {
-  case request.get_header(req, "content-type") {
-    Ok(content_type) -> {
-      case string.contains(content_type, ";restless") {
-        False -> req
-        True -> {
-          let fields =
-            read_raw_body(req) |> uri.parse_query |> result.unwrap([])
-          let method = case list.key_find(fields, "method") {
-            Ok(value) -> http.parse_method(value) |> result.unwrap(req.method)
-            Error(_) -> req.method
-          }
-          let req =
-            fields
-            |> list.filter_map(fn(field) {
-              case field {
-                #("header", value) -> Ok(value)
-                _ -> Error(Nil)
-              }
-            })
-            |> list.fold(
-              request.Request(..req, method: method),
-              fn(req, header) {
-                case string.split_once(header, ": ") {
-                  Ok(#(name, value)) ->
-                    request.set_header(req, string.lowercase(name), value)
-                  Error(_) -> req
-                }
-              },
-            )
-          case list.key_find(fields, "body") {
-            Ok(body) ->
-              request.set_header(req, "x-floodgate-restless-body", body)
-            Error(_) -> req
-          }
-        }
+  req: request.Request(HttpBody),
+) -> Result(request.Request(HttpBody), BodyReadError) {
+  let restless =
+    request.get_header(req, "content-type")
+    |> result.map(fn(value) {
+      let parts =
+        value
+        |> string.lowercase
+        |> string.split(";")
+        |> list.map(string.trim)
+      list.contains(parts, "application/x-www-form-urlencoded")
+      && list.contains(parts, "restless")
+    })
+    |> result.unwrap(False)
+  case
+    req.method == http.Post
+    && restless
+    && fluid_rest_path(request.path_segments(req))
+  {
+    False -> Ok(req)
+    True -> {
+      use raw <- result.try(read_body(req))
+      use fields <- result.try(
+        uri.parse_query(raw) |> result.replace_error(MalformedBody),
+      )
+      let method = case list.key_find(fields, "method") {
+        Ok(value) ->
+          value
+          |> string.uppercase
+          |> http.parse_method
+          |> result.unwrap(req.method)
+        Error(_) -> req.method
       }
+      let req =
+        fields
+        |> list.fold(request.Request(..req, method: method), fn(req, field) {
+          case field {
+            #("header", header) ->
+              case string.split_once(header, ":") {
+                Ok(#(name, value)) ->
+                  request.set_header(
+                    req,
+                    string.lowercase(name),
+                    string.trim(value),
+                  )
+                Error(_) -> req
+              }
+            _ -> req
+          }
+        })
+      // The envelope was consumed; an absent body means an empty payload,
+      // never a second socket read or a client-supplied header.
+      let body = list.key_find(fields, "body") |> result.unwrap("")
+      Ok(request.set_body(req, fn() { Ok(body) }))
     }
-    Error(_) -> req
   }
 }
 
-fn read_raw_body(req: request.Request(mist.Connection)) -> String {
-  case mist.read_body(req, 4_000_000) {
-    Ok(r) -> bit_array.to_string(r.body) |> result.unwrap("")
-    Error(_) -> ""
+fn fluid_rest_path(path: List(String)) -> Bool {
+  case path {
+    ["documents", _]
+    | ["documents", _, _]
+    | ["documents", _, "session", _]
+    | ["documents", _, _, "deltas"]
+    | ["deltas", _, _]
+    | ["repos", _, "commits"]
+    | ["repos", _, "git", "refs", ..] -> True
+    ["repos", _, "git", kind]
+      | ["repos", _, "git", kind, _]
+      if kind == "blobs" || kind == "trees" || kind == "commits"
+    -> True
+    _ -> False
+  }
+}
+
+fn read_raw_body(
+  req: request.Request(mist.Connection),
+) -> Result(String, BodyReadError) {
+  mist.read_body(req, 4_000_000)
+  |> result.map(fn(req) { req.body })
+  |> decode_http_body
+}
+
+/// Convert bounded HTTP bytes without turning a failed read into an empty body.
+pub fn decode_http_body(
+  body: Result(BitArray, mist.ReadError),
+) -> Result(String, BodyReadError) {
+  case body {
+    Ok(bytes) -> bit_array.to_string(bytes) |> result.replace_error(InvalidUtf8)
+    Error(mist.ExcessBody) -> Error(ExcessBody)
+    Error(mist.MalformedBody) -> Error(MalformedBody)
+  }
+}
+
+fn body_response(
+  outcome: Result(value, BodyReadError),
+  next: fn(value) -> response.Response(mist.ResponseData),
+) -> response.Response(mist.ResponseData) {
+  case outcome {
+    Ok(value) -> next(value)
+    Error(ExcessBody) ->
+      json.object([#("error", json.string("request body too large"))])
+      |> json.to_string
+      |> json_response(413)
+    Error(InvalidUtf8) | Error(MalformedBody) -> bad_request()
   }
 }
 

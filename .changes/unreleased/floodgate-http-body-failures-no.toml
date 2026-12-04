@@ -1,0 +1,14 @@
+package = "floodgate"
+kind = "Fixed"
+body = '''
+#### HTTP body failures no longer create empty documents.
+
+Oversized HTTP request bodies now return 413, and invalid UTF-8 or malformed
+bodies return 400 instead of reaching document or summary storage as empty
+payloads. The HTTP body limit remains 4,000,000 bytes.
+
+RestLess tunneling is limited to supported Fluid REST paths. Admin, API,
+authentication, and health routes are not rewritten. Tunneled authorization
+remains supported, including headers with no space after the colon. The
+`x-floodgate-restless-body` header no longer supplies request bodies.
+'''
