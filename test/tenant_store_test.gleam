@@ -10,7 +10,7 @@ import shared_store_test_support as shared
 pub fn concurrent_secret_rotations_retain_both_slots_after_reopen_test() -> Nil {
   use backend, name, directory <- shared.with_store
   let tenant = store.create_tenant(backend, "Concurrent") |> should.be_ok
-  list.range(1, 20)
+  list.repeat(Nil, 20)
   |> list.each(fn(_) {
     let #(first, second) =
       shared.concurrently(
@@ -30,7 +30,7 @@ pub fn concurrent_secret_rotations_retain_both_slots_after_reopen_test() -> Nil 
 pub fn concurrent_delete_and_rotation_do_not_resurrect_tenants_test() -> Nil {
   use backend, name, directory <- shared.with_store
   let ids =
-    list.range(1, 20)
+    list.repeat(Nil, 20)
     |> list.map(fn(_) {
       let tenant = store.create_tenant(backend, "Deleted") |> should.be_ok
       let #(deleted, rotated) =

@@ -2,7 +2,6 @@ import exception
 import floodgate/store
 import gleam/dynamic/decode
 import gleam/erlang/process
-import gleam/int
 import gleam/list
 import gleam/string
 import gleeunit/should
@@ -20,9 +19,9 @@ pub fn shared_tables_keep_protected_reads_test() -> Nil {
 
 pub fn concurrent_ref_creates_have_one_winner_test() -> Nil {
   use backend, name, directory <- shared.with_store
-  list.range(1, 20)
-  |> list.each(fn(index) {
-    let ref = "heads/" <> int.to_string(index)
+  list.repeat(Nil, 20)
+  |> list.each(fn(_) {
+    let ref = "heads/" <> store.generate_tenant_id()
     let #(first, second) =
       shared.concurrently(
         fn() { store.create_ref(backend, "tenant", ref, "first") },
@@ -46,7 +45,7 @@ pub fn concurrent_ref_creates_have_one_winner_test() -> Nil {
 
 pub fn concurrent_ref_updates_agree_with_reopened_storage_test() -> Nil {
   use backend, name, directory <- shared.with_store
-  list.range(1, 10)
+  list.repeat(Nil, 10)
   |> list.each(fn(_) {
     let #(first, second) =
       shared.concurrently(

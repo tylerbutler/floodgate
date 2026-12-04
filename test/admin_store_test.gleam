@@ -15,7 +15,7 @@ pub fn concurrent_admin_updates_agree_with_reopened_storage_test() -> Nil {
   let second = admin_auth.new_admin_user("shared", "second", "Second", "", 2)
   let session = admin_auth.new_admin_session("shared", 1, 60)
   let changed_session = admin_auth.AdminSession(..session, expires_at: 120)
-  list.range(1, 20)
+  list.repeat(Nil, 20)
   |> list.each(fn(_) {
     let #(left, right) =
       shared.concurrently(fn() { store.put_admin_user(backend, first) }, fn() {
