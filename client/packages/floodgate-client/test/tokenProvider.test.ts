@@ -255,6 +255,28 @@ describe("RemoteFloodgateTokenProvider", () => {
 			expect(user).toEqual(mockUser);
 		});
 
+		it("returns the identity from its own mint when another document's mint fails", async () => {
+			const success = new Response();
+			vi.spyOn(success, "json").mockResolvedValue({
+				jwt: "test-jwt-token",
+				expiresIn: 3600,
+				user: mockUser,
+			});
+			const failure = new Response();
+			vi.spyOn(failure, "json").mockResolvedValue({ jwt: "test-jwt-token" });
+			fetchSpy.mockResolvedValueOnce(success).mockResolvedValueOnce(failure);
+			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
+			await Promise.all([
+				expect(provider.resolveUser(TENANT_ID, DOCUMENT_ID)).resolves.toEqual(
+					mockUser,
+				),
+				expect(
+					provider.fetchStorageToken(TENANT_ID, "another-doc"),
+				).rejects.toThrow("missing required 'user' field"),
+			]);
+			expect(provider.resolvedUser).toBeUndefined();
+		});
+
 		it("resolveUser accepts an optional documentId and defaults to empty string", async () => {
 			const provider = new RemoteFloodgateTokenProvider(ENDPOINT, CREDENTIAL);
 			const user = await provider.resolveUser(TENANT_ID);

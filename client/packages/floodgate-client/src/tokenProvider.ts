@@ -17,6 +17,11 @@ export interface FloodgateIdentity {
 	readonly name: string;
 }
 
+interface MintedToken {
+	readonly jwt: string;
+	readonly user: FloodgateIdentity;
+}
+
 /**
  * Token provider that fetches JWTs from the Floodgate `POST /api/tenants/:tenant/token-mint` endpoint.
  *
@@ -45,9 +50,9 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 	private readonly authCredential: string;
 	private readonly cache = new Map<
 		string,
-		{ token: string; expiresAt: number }
+		{ token: MintedToken; expiresAt: number }
 	>();
-	private readonly inFlight = new Map<string, Promise<ITokenResponse>>();
+	private readonly inFlight = new Map<string, Promise<MintedToken>>();
 	private _resolvedUser: FloodgateIdentity | undefined;
 
 	/**
@@ -66,7 +71,8 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		documentId?: string,
 		refresh?: boolean,
 	): Promise<ITokenResponse> {
-		return this.fetchToken(tenantId, documentId ?? "", refresh);
+		const { jwt } = await this.fetchToken(tenantId, documentId ?? "", refresh);
+		return { jwt };
 	}
 
 	/** Fetches a JWT for storage operations. */
@@ -75,7 +81,8 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		documentId: string,
 		refresh?: boolean,
 	): Promise<ITokenResponse> {
-		return this.fetchToken(tenantId, documentId, refresh);
+		const { jwt } = await this.fetchToken(tenantId, documentId, refresh);
+		return { jwt };
 	}
 
 	/** Last validated server identity; undefined before a successful fetch or after a failure. */
@@ -94,21 +101,15 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		tenantId: string,
 		documentId = "",
 	): Promise<FloodgateIdentity> {
-		await this.fetchToken(tenantId, documentId, /* refresh */ true);
-		// fetchToken always sets _resolvedUser on success (user is required); this is a safety net
-		if (this._resolvedUser === undefined) {
-			throw new Error(
-				"Floodgate token-mint endpoint did not return user info. Ensure the server is up to date.",
-			);
-		}
-		return this._resolvedUser;
+		const { user } = await this.fetchToken(tenantId, documentId, true);
+		return user;
 	}
 
 	private async fetchToken(
 		tenantId: string,
 		documentId: string,
 		refresh?: boolean,
-	): Promise<ITokenResponse> {
+	): Promise<MintedToken> {
 		const cacheKey = JSON.stringify([tenantId, documentId]);
 		this.pruneExpiredTokens();
 
@@ -120,7 +121,7 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		if (!refresh) {
 			const cached = this.cache.get(cacheKey);
 			if (cached !== undefined && cached.expiresAt > Date.now()) {
-				return { jwt: cached.token };
+				return cached.token;
 			}
 		}
 
@@ -150,7 +151,7 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		tenantId: string,
 		documentId: string,
 		cacheKey: string,
-	): Promise<ITokenResponse> {
+	): Promise<MintedToken> {
 		const response = await fetch(this.tokenEndpoint, {
 			method: "POST",
 			headers: {
@@ -187,7 +188,7 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 				"Floodgate token-mint response 'user' field has unexpected shape.",
 			);
 		}
-		const newUser: FloodgateIdentity = { id: u.id, name: u.name };
+		const user: FloodgateIdentity = { id: u.id, name: u.name };
 
 		// expiresIn must be a finite positive number
 		const rawExpiresIn = data["expiresIn"];
@@ -202,14 +203,14 @@ export class RemoteFloodgateTokenProvider implements ITokenProvider {
 		}
 
 		// All validations passed — apply state atomically
-		const jwt = data["jwt"];
-		this._resolvedUser = newUser;
+		const token = { jwt: data["jwt"], user };
+		this._resolvedUser = user;
 		this.pruneExpiredTokens();
 		const expiresAt = Date.now() + rawExpiresIn * 1000 - 60_000;
 		if (expiresAt > Date.now()) {
-			this.cache.set(cacheKey, { token: jwt, expiresAt });
+			this.cache.set(cacheKey, { token, expiresAt });
 		}
 
-		return { jwt };
+		return token;
 	}
 }

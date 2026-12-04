@@ -63,10 +63,11 @@ export class FloodgateUrlResolver implements IUrlResolver {
 	}
 
 	private documentIdFromUrl(value: string): string {
-		const path =
-			value.startsWith("http://") || value.startsWith("https://")
-				? new URL(value).pathname
-				: (value.split(/[?#]/, 1)[0] ?? "");
+		// Read the raw path so URL parsing cannot hide a dot-only document segment.
+		const path = (value.split(/[?#]/, 1)[0] ?? "").replace(
+			/^https?:\/\/[^/]*/i,
+			"",
+		);
 		const segments = path.split("/").filter((segment) => segment.length > 0);
 		const documentId = segments.at(-1);
 		if (documentId === undefined || documentId.length === 0) {
@@ -87,27 +88,33 @@ export function createFloodgateResolvedUrl(
 	);
 	const tenantId = connection.tenantId ?? DEFAULT_TENANT_ID;
 
-	if (tenantId.length === 0) {
-		throw new Error("Floodgate tenantId must not be empty");
-	}
-	if (documentId.length === 0) {
-		throw new Error("Floodgate documentId must not be empty");
-	}
-	const tenantSegment = encodeURIComponent(tenantId);
-	const documentSegment = encodeURIComponent(documentId);
+	validatePathId(tenantId, "tenantId");
+	validatePathId(documentId, "documentId");
 
 	return {
 		type: "fluid",
 		id: documentId,
-		url: `${httpUrl}/${tenantSegment}/${documentSegment}`,
+		url: `${httpUrl}/${tenantId}/${documentId}`,
 		tokens: {},
 		endpoints: {
 			ordererUrl: httpUrl,
-			deltaStorageUrl: `${httpUrl}/documents/${tenantSegment}/${documentSegment}/deltas`,
+			deltaStorageUrl: `${httpUrl}/documents/${tenantId}/${documentId}/deltas`,
 			deltaStreamUrl: socketUrl,
-			storageUrl: `${httpUrl}/repos/${tenantSegment}`,
+			storageUrl: `${httpUrl}/repos/${tenantId}`,
 		},
 	};
+}
+
+function validatePathId(id: string, field: "tenantId" | "documentId"): void {
+	if (id.length === 0) {
+		throw new Error(`Floodgate ${field} must not be empty`);
+	}
+	// Routerlicious reads these path segments as IDs without decoding them.
+	if (id === "." || id === ".." || /[^A-Za-z0-9._~!'()*-]/.test(id)) {
+		throw new Error(
+			`Floodgate ${field} must be a URL path segment that does not require encoding and is not "." or ".."`,
+		);
+	}
 }
 
 /**
