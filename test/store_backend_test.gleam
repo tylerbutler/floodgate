@@ -430,6 +430,108 @@ pub fn document_store_evicts_idle_documents_test() -> Nil {
   document_store.open_count(document_store) |> should.equal(1)
 }
 
+pub fn document_store_sweeps_orphans_before_negative_live_timestamps_test() -> Nil {
+  let #(documents, owner, registry) = eviction_test_store("0")
+  let orphan = store.topic("orphan-sweep", "orphan")
+  let live = store.topic("orphan-sweep", "live")
+  let assert Ok(Nil) = document_store.put_op(documents, orphan, 1, "orphan")
+  let assert Ok(Nil) = document_store.put_op(documents, live, 1, "live")
+  let assert [#(_, #(orphan_table, _))] = registry_lookup(registry, orphan)
+  let assert [#(_, #(live_table, timestamp))] = registry_lookup(registry, live)
+  { timestamp < -1 } |> should.be_true
+  let assert True = registry_insert(registry, #(live, #(live_table, -1)))
+  let assert True = registry_delete(registry, orphan)
+
+  let name = document_store_name(owner) |> should.be_ok
+  let subject = process.named_subject(name)
+  process.send(subject, document_store.Sweep)
+  let reply = process.new_subject()
+  process.send(subject, document_store.Open(live, False, reply))
+  process.receive(reply, 1000) |> should.be_ok |> should.be_ok
+  set.to_list(orphan_table) |> should.equal(Error(shelf.TableClosed))
+  set.to_list(live_table)
+  |> should.be_ok
+  |> should.equal([
+    #(#("o", "1"), "live"),
+  ])
+  process.kill(owner)
+}
+
+pub fn document_store_evicts_orphans_before_negative_live_timestamps_test() -> Nil {
+  let #(documents, owner, registry) = eviction_test_store("3")
+  let orphan = store.topic("orphan-lru", "orphan")
+  let older = store.topic("orphan-lru", "older")
+  let newer = store.topic("orphan-lru", "newer")
+  let next = store.topic("orphan-lru", "next")
+  let assert Ok(Nil) = document_store.put_op(documents, orphan, 1, "orphan")
+  let assert Ok(Nil) = document_store.put_op(documents, older, 1, "older")
+  let assert Ok(Nil) = document_store.put_op(documents, newer, 1, "newer")
+  let assert [#(_, #(orphan_table, _))] = registry_lookup(registry, orphan)
+  let assert [#(_, #(older_table, _))] = registry_lookup(registry, older)
+  let assert [#(_, #(newer_table, _))] = registry_lookup(registry, newer)
+  let assert True = registry_insert(registry, #(older, #(older_table, -100)))
+  let assert True = registry_insert(registry, #(newer, #(newer_table, -10)))
+  let assert True = registry_delete(registry, orphan)
+
+  let assert Ok(Nil) = document_store.put_op(documents, next, 1, "next")
+  set.to_list(orphan_table) |> should.equal(Error(shelf.TableClosed))
+  set.to_list(older_table) |> should.be_ok
+  set.to_list(newer_table) |> should.be_ok
+  document_store.open_count(documents) |> should.equal(3)
+
+  let assert [#(_, #(next_table, _))] = registry_lookup(registry, next)
+  let assert True = registry_insert(registry, #(next, #(next_table, -1)))
+  let assert Ok(Nil) =
+    document_store.put_op(
+      documents,
+      store.topic("orphan-lru", "last"),
+      1,
+      "last",
+    )
+  set.to_list(older_table) |> should.equal(Error(shelf.TableClosed))
+  set.to_list(newer_table) |> should.be_ok
+  document_store.get_ops(documents, orphan)
+  |> should.equal(Ok([#(1, "orphan")]))
+  process.kill(owner)
+}
+
+fn eviction_test_store(
+  max_open: String,
+) -> #(document_store.DocumentStore, process.Pid, runtime.EtsTable) {
+  let before = runtime.named_processes("floodgate_doc_store")
+  setenv("FLOODGATE_DOC_IDLE_MS", "0")
+  setenv("FLOODGATE_MAX_OPEN_DOCUMENTS", max_open)
+  let documents = document_store.started(unique_directory())
+  setenv("FLOODGATE_DOC_IDLE_MS", "")
+  setenv("FLOODGATE_MAX_OPEN_DOCUMENTS", "")
+  let documents = documents |> should.be_ok
+  let assert [owner] =
+    runtime.named_processes("floodgate_doc_store")
+    |> list.filter(fn(pid) { !list.contains(before, pid) })
+  let assert [registry] = runtime.owned_tables([owner])
+  #(documents, owner, registry)
+}
+
+@external(erlang, "ets", "lookup")
+fn registry_lookup(
+  registry: runtime.EtsTable,
+  topic: String,
+) -> List(#(String, document_store.Entry))
+
+@external(erlang, "ets", "insert")
+fn registry_insert(
+  registry: runtime.EtsTable,
+  row: #(String, document_store.Entry),
+) -> Bool
+
+@external(erlang, "ets", "delete")
+fn registry_delete(registry: runtime.EtsTable, topic: String) -> Bool
+
+@external(erlang, "runtime_test_support_ffi", "registered_name")
+fn document_store_name(
+  owner: process.Pid,
+) -> Result(process.Name(document_store.Message), Nil)
+
 @external(erlang, "floodgate_ffi", "setenv")
 fn setenv(name: String, value: String) -> Nil
 

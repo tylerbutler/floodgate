@@ -76,6 +76,8 @@ import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/order
 import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
@@ -285,7 +287,10 @@ fn handle(
           state,
           dict.keys(
             dict.filter(state.open, fn(topic, _table) {
-              last_used(state, topic) <= cutoff
+              case last_used(state, topic) {
+                None -> True
+                Some(timestamp) -> timestamp <= cutoff
+              }
             }),
           ),
         )
@@ -311,7 +316,12 @@ fn enforce_max_open(state: OwnerState) -> OwnerState {
           case
             dict.keys(state.open)
             |> list.sort(fn(left, right) {
-              int.compare(last_used(state, left), last_used(state, right))
+              case last_used(state, left), last_used(state, right) {
+                None, None -> order.Eq
+                None, Some(_) -> order.Lt
+                Some(_), None -> order.Gt
+                Some(left), Some(right) -> int.compare(left, right)
+              }
             })
           {
             [] -> state
@@ -321,12 +331,11 @@ fn enforce_max_open(state: OwnerState) -> OwnerState {
   }
 }
 
-/// When a document was last touched, or `0` if its row has gone — which means
-/// it is not in use, so treating it as maximally stale is right.
-fn last_used(state: OwnerState, topic: String) -> Int {
+/// A missing row is older than any timestamp, including negative monotonic time.
+fn last_used(state: OwnerState, topic: String) -> Option(Int) {
   case document_registry.lookup(state.document_store.registry, topic) {
-    Ok(#(_table, last_used)) -> last_used
-    Error(Nil) -> 0
+    Ok(#(_table, last_used)) -> Some(last_used)
+    Error(Nil) -> None
   }
 }
 
