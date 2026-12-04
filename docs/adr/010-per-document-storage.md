@@ -69,7 +69,10 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    cadence and the same `FLOODGATE_DOC_IDLE_MS` window the document actors
    already use, and evicts the least recently used at
    `FLOODGATE_MAX_OPEN_DOCUMENTS`. This is what converts (1) into a bound on
-   *active* documents.
+   *active* documents. A table with no registry row is closed by the next sweep
+   and is evicted before any registered table when the cap is reached.
+   Missing timestamps are distinct from monotonic timestamps, which can be
+   negative.
 
 7. **Reads never create unknown documents.** Opening a shelf table creates its
    DETS file, so reads pass `create: False` and miss instead. The old

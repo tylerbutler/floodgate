@@ -1,0 +1,9 @@
+package = "floodgate"
+kind = "Fixed"
+body = """
+#### Orphaned document tables are evicted before active tables.
+
+Idle sweeps now close document tables with missing registry entries. The
+open-document limit also evicts these tables before active documents, even
+when the monotonic clock returns negative timestamps. Stored document data
+remains available when an evicted table is reopened."""
