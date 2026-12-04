@@ -66,7 +66,7 @@ pub fn http_private_header_cannot_replace_the_request_body_test() -> Nil {
 pub fn http_restless_preserves_tunneled_auth_and_summary_test() -> Nil {
   let #(document_session, config) = http_body_context()
   let envelope =
-    uri.to_query([
+    uri.query_to_string([
       #("method", "post"),
       #("header", "Authorization:\t" <> http_authorization("tunneled") <> "  "),
       #("header", "Content-Type:application/json"),
@@ -104,7 +104,7 @@ pub fn http_restless_preserves_tunneled_auth_and_summary_test() -> Nil {
           http.Post,
           path,
           Ok(
-            uri.to_query([
+            uri.query_to_string([
               #("method", "get"),
               #("header", "Authorization:" <> http_authorization("tunneled")),
             ]),
@@ -147,7 +147,7 @@ pub fn http_restless_requires_the_form_media_type_and_exact_marker_test() -> Nil
 pub fn http_restless_missing_body_ignores_private_headers_test() -> Nil {
   let #(document_session, config) = http_body_context()
   let envelope =
-    uri.to_query([
+    uri.query_to_string([
       #("method", "POST"),
       #("header", "Authorization:" <> http_authorization("no-body")),
       #("header", "x-floodgate-restless-body:{\"summary\":{\"type\":\"blob\"}}"),
@@ -189,7 +189,7 @@ pub fn http_restless_is_not_applied_outside_supported_fluid_paths_test() -> Nil 
     fn(test_case) {
       let #(method, path, tunneled_method, status) = test_case
       let envelope =
-        uri.to_query([
+        uri.query_to_string([
           #("method", tunneled_method),
           #("header", "Authorization:Bearer http-admin-key"),
         ])
