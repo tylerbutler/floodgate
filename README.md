@@ -120,6 +120,16 @@ To publish a server release, see [RELEASING.md](RELEASING.md).
 | `FLOODGATE_PUBLIC_URL` | `http://localhost:<port>` | Externally reachable base URL |
 | `FLOODGATE_ALLOWED_ORIGINS` | *(same-origin)* | Comma-separated allow-list, or `*` |
 
+Environment names and values use UTF-8. Missing, empty, or invalidly encoded
+values select the documented default. The internal environment setter rejects
+invalid UTF-8 before changing a value.
+
+Failed document initialization and head-ref probes do not retain empty session
+actors, even when `FLOODGATE_DOC_IDLE_MS=0`. Failed recovery or membership reads
+return an unavailable result instead of crashing the document actor. Calls to a
+named actor stay bound to the PID that was monitored; a replacement cannot
+receive a request intended for the previous process.
+
 ### Limits
 
 `FLOODGATE_ALLOWED_ORIGINS` applies to **both** socket endpoints. Non-browser clients —

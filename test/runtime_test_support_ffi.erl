@@ -2,7 +2,9 @@
 %% transferred and no exceptions are hidden; disappearing resources are absent.
 -module(runtime_test_support_ffi).
 -export([monitors/1, monitors_process/2, messages/0, registered_name/1,
-         ets_owner/1, table_alive/1, file_alive/1]).
+         ets_owner/1, table_alive/1, file_alive/1,
+         with_environment/3, environment_present/1, environment_equals/2,
+         unique_environment_name/0, try_setenv/2]).
 
 -type ets_table() :: ets:tid() | atom().
 -type observed_monitor() :: {atom(), term()}.
@@ -45,3 +47,51 @@ table_alive(Table) ->
 -spec file_alive(atom()) -> boolean().
 file_alive(Name) ->
     dets:info(Name, type) =/= undefined.
+
+%% Test-only scope, not a synchronization mechanism. The caller must prevent
+%% concurrent access to this key and must not kill the scope's process.
+%% Keep the raw OS list so restoration preserves presence and exact contents.
+%% after runs on normal return and exceptions, but cannot handle an exit:kill
+%% signal or VM shutdown. No child processes or other resources are created.
+-spec with_environment(binary(), none | {some, binary()}, fun(() -> A)) -> A.
+with_environment(Name, Value, Run) ->
+    NameChars = unicode:characters_to_list(Name, utf8),
+    Original = os:getenv(NameChars),
+    try
+        case Value of
+            none -> true = os:unsetenv(NameChars);
+            {some, Text} -> nil = floodgate_ffi:setenv(Name, Text)
+        end,
+        Run()
+    after
+        case Original of
+            false -> true = os:unsetenv(NameChars);
+            TextValue -> true = os:putenv(NameChars, TextValue)
+        end
+    end.
+
+-spec environment_present(binary()) -> boolean().
+environment_present(Name) ->
+    os:getenv(unicode:characters_to_list(Name, utf8)) =/= false.
+
+%% Independent OS observation: a roundtrip through two faulty byte conversions
+%% can otherwise pass while the stored Unicode name and value are both wrong.
+-spec environment_equals(binary(), binary()) -> boolean().
+environment_equals(Name, Value) ->
+    os:getenv(unicode:characters_to_list(Name, utf8)) =:=
+        unicode:characters_to_list(Value, utf8).
+
+-spec unique_environment_name() -> binary().
+unique_environment_name() ->
+    Suffix = integer_to_binary(erlang:unique_integer([positive, monotonic])),
+    <<"FLOODGATE_ENV_TEST_", Suffix/binary>>.
+
+%% Invalid byte sequences are deliberate boundary inputs, not Gleam Strings.
+%% Only the specified setter input error is converted; other defects propagate.
+-spec try_setenv(binary(), binary()) -> {ok, nil} | {error, nil}.
+try_setenv(Name, Value) ->
+    try floodgate_ffi:setenv(Name, Value) of
+        nil -> {ok, nil}
+    catch
+        error:badarg -> {error, nil}
+    end.

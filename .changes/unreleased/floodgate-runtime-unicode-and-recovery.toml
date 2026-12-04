@@ -1,0 +1,11 @@
+package = "floodgate"
+kind = "Fixed"
+body = '''
+#### Unicode configuration and document recovery no longer crash runtime actors.
+
+Environment values support non-Latin text, and invalid UTF-8 selects the
+configured default. Calls to named actors send only to the monitored process,
+not an unmonitored replacement. Failed document recovery and membership reads
+return errors without crashing the actor. Failed initialization and head-ref
+probes release empty session actors even when idle eviction is disabled.
+'''
