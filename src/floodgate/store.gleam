@@ -249,8 +249,8 @@ pub fn put_ref(
   backend.put_ref(tenant, ref, sha)
 }
 
-/// Create a ref only if absent. `Ok(False)` means it already exists with a
-/// different sha; `Error(Nil)` means storage itself failed.
+/// Create a ref only if absent. `Ok(False)` means it already exists, even with
+/// the same sha; `Error(Nil)` means storage itself failed.
 pub fn create_ref(
   backend: Backend,
   tenant: String,
