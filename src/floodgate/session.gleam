@@ -98,7 +98,7 @@ pub fn mode_to_string(mode: Mode) -> String {
 }
 
 pub type Message {
-  Create(topic: String, reply: Subject(Bool))
+  Create(topic: String, reply: Subject(Result(Bool, Nil)))
   CreateInitialized(
     topic: String,
     build: fn() -> Result(Option(#(String, Int)), initial_summary.PersistError),
@@ -111,21 +111,21 @@ pub type Message {
     client: String,
     join_data: String,
     timestamp: Int,
-    reply: Subject(ConnectionResult),
+    reply: Subject(Result(ConnectionResult, Nil)),
   )
-  Join(topic: String, client_id: String, reply: Subject(Bool))
+  Join(topic: String, client_id: String, reply: Subject(Result(Bool, Nil)))
   JoinPresence(
     topic: String,
     client_id: String,
     mode: Mode,
-    reply: Subject(Bool),
+    reply: Subject(Result(Bool, Nil)),
   )
   JoinSequenced(
     topic: String,
     client_id: String,
     data: String,
     timestamp: Int,
-    reply: Subject(JoinResult),
+    reply: Subject(Result(JoinResult, Nil)),
   )
   Leave(topic: String, client_id: String)
   LeavePresence(topic: String, client_id: String)
@@ -133,7 +133,7 @@ pub type Message {
     topic: String,
     client_id: String,
     timestamp: Int,
-    reply: Subject(LeaveResult),
+    reply: Subject(Result(LeaveResult, Nil)),
   )
   Submit(
     topic: String,
@@ -141,7 +141,7 @@ pub type Message {
     client_sequence_number: Int,
     reference_sequence_number: Int,
     contents: String,
-    reply: Subject(SubmitResult),
+    reply: Subject(Result(SubmitResult, Nil)),
   )
   SubmitMessage(
     topic: String,
@@ -149,7 +149,7 @@ pub type Message {
     client_sequence_number: Int,
     reference_sequence_number: Int,
     build: fn(Int, Int) -> String,
-    reply: Subject(SubmitMessageResult),
+    reply: Subject(Result(SubmitMessageResult, Nil)),
   )
   SubmitSummary(
     topic: String,
@@ -159,7 +159,7 @@ pub type Message {
     contents: String,
     response_contents: String,
     handle: Option(String),
-    reply: Subject(SubmitSummaryResult),
+    reply: Subject(Result(SubmitSummaryResult, Nil)),
   )
   SubmitSummaryMessages(
     topic: String,
@@ -168,23 +168,23 @@ pub type Message {
     reference_sequence_number: Int,
     build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
       #(String, String, Option(String)),
-    reply: Subject(SubmitSummaryMessagesResult),
+    reply: Subject(Result(SubmitSummaryMessagesResult, Nil)),
   )
   Clients(topic: String, reply: Subject(List(String)))
   Roster(topic: String, reply: Subject(List(#(String, String))))
-  Exists(topic: String, reply: Subject(Bool))
-  SequenceNumber(topic: String, reply: Subject(Int))
+  Exists(topic: String, reply: Subject(Result(Bool, Nil)))
+  SequenceNumber(topic: String, reply: Subject(Result(Int, Nil)))
   InitializeSummary(
     topic: String,
     handle: String,
     sequence_number: Int,
-    reply: Subject(Nil),
+    reply: Subject(Result(Nil, Nil)),
   )
   SetSummary(
     topic: String,
     handle: String,
     sequence_number: Int,
-    reply: Subject(Nil),
+    reply: Subject(Result(Nil, Nil)),
   )
   PublishedSummary(
     reply: Subject(Result(Option(#(String, Int)), git.PublicationError)),
@@ -606,6 +606,7 @@ fn send_document(session: Session, topic: String, message: Message) -> Nil {
 
 pub fn create(session: Session, topic: String) -> Result(Bool, Nil) {
   call_document(session, topic, 1000, Create(topic, _))
+  |> result.flatten
 }
 
 pub fn create_initialized(
@@ -623,6 +624,7 @@ pub fn join(
   client_id: String,
 ) -> Result(Bool, Nil) {
   call_document(session, topic, 1000, Join(topic, client_id, _))
+  |> result.flatten
 }
 
 pub fn connect(
@@ -643,6 +645,7 @@ pub fn connect(
     timestamp,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn join_presence(
@@ -652,6 +655,7 @@ pub fn join_presence(
   mode: Mode,
 ) -> Result(Bool, Nil) {
   call_document(session, topic, 1000, JoinPresence(topic, client_id, mode, _))
+  |> result.flatten
 }
 
 pub fn join_sequenced(
@@ -668,6 +672,7 @@ pub fn join_sequenced(
     timestamp,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn submit(
@@ -686,6 +691,7 @@ pub fn submit(
     contents,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn submit_message(
@@ -704,6 +710,7 @@ pub fn submit_message(
     build,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn submit_summary(
@@ -726,6 +733,7 @@ pub fn submit_summary(
     handle,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn submit_summary_messages(
@@ -745,6 +753,7 @@ pub fn submit_summary_messages(
     build,
     _,
   ))
+  |> result.flatten
 }
 
 pub fn leave(session: Session, topic: String, client_id: String) -> Nil {
@@ -771,6 +780,7 @@ pub fn leave_sequenced(
     timestamp,
     _,
   ))
+  |> result.flatten
 }
 
 /// Ops after `sequence_number`, straight from storage — no process involved.
@@ -815,6 +825,7 @@ pub fn exists(session: Session, topic: String) -> Result(Bool, Nil) {
     Ok(subject) ->
       safe_call.call(subject, 1000, Exists(topic, _))
       |> result.replace_error(Nil)
+      |> result.flatten
     Error(Nil) -> document_state.stored_document_exists(session.storage, topic)
   }
 }
@@ -824,6 +835,7 @@ pub fn sequence_number(session: Session, topic: String) -> Result(Int, Nil) {
     Ok(subject) ->
       safe_call.call(subject, 1000, SequenceNumber(topic, _))
       |> result.replace_error(Nil)
+      |> result.flatten
     // Same rebuild the actor would do on its first touch, without keeping it.
     Error(Nil) ->
       document_state.rehydrate(session.storage, topic)
@@ -850,6 +862,7 @@ pub fn set_summary(
     sequence_number,
     _,
   ))
+  |> result.flatten
 }
 
 /// Advance a client's reference sequence number without sequencing an op, so
@@ -884,6 +897,7 @@ pub fn initialize_summary(
     sequence_number,
     _,
   ))
+  |> result.flatten
 }
 
 /// The stored pointer can lag a durable ack after an interrupted publication.
@@ -1108,9 +1122,8 @@ fn document(
   storage: store.Backend,
   topic: String,
   state: DocumentState,
-) -> Document {
-  let assert Ok(document) = recover_document(storage, topic, state)
-  document
+) -> Result(Document, Nil) {
+  recover_document(storage, topic, state) |> result.replace_error(Nil)
 }
 
 fn recover_document(
@@ -1125,10 +1138,14 @@ fn recover_document(
       use recovery <- result.try(document_state.recover(storage, topic))
       list.each(recovery.warnings, log_summary_recovery(topic, _))
       let #(handle, sequence_number) = recovery.document.summary
+      use stored_summary <- result.try(case store.get_summary(storage, topic) {
+        Ok(summary) -> Ok(Some(summary))
+        Error(store.NotFound) -> Ok(None)
+        Error(store.Unavailable) -> Error(git.StorageUnavailable)
+      })
       use Nil <- result.try(
         case
-          handle != ""
-          && store.get_summary(storage, topic) != Ok(#(handle, sequence_number))
+          handle != "" && stored_summary != Some(#(handle, sequence_number))
         {
           True ->
             store.put_summary(storage, topic, handle, sequence_number)
@@ -1158,14 +1175,10 @@ fn already_exists(
   storage: store.Backend,
   topic: String,
   state: DocumentState,
-) -> Bool {
+) -> Result(Bool, Nil) {
   case state.document {
-    Some(_) -> True
-    None -> {
-      let assert Ok(exists) =
-        document_state.stored_document_exists(storage, topic)
-      exists
-    }
+    Some(_) -> Ok(True)
+    None -> document_state.stored_document_exists(storage, topic)
   }
 }
 
@@ -1176,12 +1189,36 @@ fn cache(
   actor.continue(DocumentState(..state, document: Some(document)))
 }
 
+fn continue_or_stop(
+  state: DocumentState,
+) -> actor.Next(DocumentState, Message) {
+  case state.document {
+    None -> actor.stop()
+    Some(_) -> actor.continue(state)
+  }
+}
+
+fn read_or_reply(
+  read: Result(value, Nil),
+  reply: Subject(Result(response, Nil)),
+  state: DocumentState,
+  next: fn(value) -> actor.Next(DocumentState, Message),
+) -> actor.Next(DocumentState, Message) {
+  case read {
+    Ok(value) -> next(value)
+    Error(Nil) -> {
+      process.send(reply, Error(Nil))
+      continue_or_stop(state)
+    }
+  }
+}
+
 fn reconcile_membership(
   storage: store.Backend,
   topic: String,
   document: Document,
-) -> #(Document, List(#(Int, String))) {
-  let assert Ok(ops) = store.get_ops(storage, topic)
+) -> Result(#(Document, List(#(Int, String))), Nil) {
+  use ops <- result.try(store.get_ops(storage, topic))
   let unmatched =
     ops
     |> document_state.unmatched_clients
@@ -1192,7 +1229,7 @@ fn reconcile_membership(
         sequence_leave(storage, topic, acc.0, client_id, now_seconds() * 1000)
       #(next, [op, ..acc.1])
     })
-  #(reconciled, list.reverse(newest_first))
+  Ok(#(reconciled, list.reverse(newest_first)))
 }
 
 fn sequence_leave(
@@ -1240,48 +1277,73 @@ fn handle(
       case recover_document(storage, topic, state) {
         Error(error) -> {
           process.send(reply, Error(error))
-          actor.continue(state)
+          continue_or_stop(state)
         }
         Ok(document) -> {
-          process.send(reply, Ok(summary_option(document.summary)))
           case already_exists(storage, topic, state) {
-            True -> cache(state, document)
-            False -> actor.continue(state)
+            Error(Nil) -> {
+              process.send(reply, Error(git.StorageUnavailable))
+              continue_or_stop(state)
+            }
+            Ok(exists) -> {
+              process.send(reply, Ok(summary_option(document.summary)))
+              case exists {
+                True -> cache(state, document)
+                False -> continue_or_stop(state)
+              }
+            }
           }
         }
       }
     }
     WriteHeadRef(tenant, ref, sha, create, own_head, reply) -> {
-      let outcome = case own_head || already_exists(storage, topic, state) {
+      let outcome = case own_head {
         True -> RefReserved
-        False -> write_generic_ref(storage, tenant, ref, sha, create)
+        False ->
+          case already_exists(storage, topic, state) {
+            Error(Nil) -> RefUnavailable
+            Ok(True) -> RefReserved
+            Ok(False) -> write_generic_ref(storage, tenant, ref, sha, create)
+          }
       }
       process.send(reply, outcome)
-      actor.continue(state)
+      continue_or_stop(state)
     }
     Create(topic, reply) -> {
-      let existing = already_exists(storage, topic, state)
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_document(storage, topic)
-      let document = document(storage, topic, state)
-      process.send(reply, existing)
+      process.send(reply, Ok(existing))
       cache(state, document)
     }
     CreateInitialized(topic, build, reply) -> {
-      let existing = already_exists(storage, topic, state)
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
       case existing {
         True -> {
           process.send(reply, Ok(AlreadyExists))
-          actor.continue(state)
+          continue_or_stop(state)
         }
         False ->
           case build() {
             Error(initial_summary.StorageUnavailable) -> {
               process.send(reply, Error(Nil))
-              actor.continue(state)
+              continue_or_stop(state)
             }
             Error(initial_summary.InvalidSummary) -> {
               process.send(reply, Ok(InvalidInitialSummary))
-              actor.continue(state)
+              continue_or_stop(state)
             }
             Ok(summary) -> {
               persist_document(storage, topic)
@@ -1311,13 +1373,22 @@ fn handle(
       }
     }
     Connect(topic, client_id, mode, client, join_data, timestamp, reply) -> {
-      let existing = already_exists(storage, topic, state)
-      persist_document(storage, topic)
-      let document = document(storage, topic, state)
-      let #(document, recovery) = case state.membership_reconciled {
-        True -> #(document, [])
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
+      let reconciled = case state.membership_reconciled {
+        True -> Ok(#(document, []))
         False -> reconcile_membership(storage, topic, document)
       }
+      use #(document, recovery) <- read_or_reply(reconciled, reply, state)
+      persist_document(storage, topic)
       let roster = dict.to_list(document.presence)
       let #(handle, summary_sequence_number) = document.summary
       case mode {
@@ -1342,7 +1413,7 @@ fn handle(
           persist_op(storage, topic, sequence_number, message)
           process.send(
             reply,
-            Connected(
+            Ok(Connected(
               existing,
               roster,
               document_state.initial_messages(
@@ -1353,7 +1424,7 @@ fn handle(
               sequence_number,
               recovery,
               Writer(sequence_number, message),
-            ),
+            )),
           )
           cache(
             DocumentState(..state, membership_reconciled: True),
@@ -1371,7 +1442,7 @@ fn handle(
         Read -> {
           process.send(
             reply,
-            Connected(
+            Ok(Connected(
               existing,
               roster,
               document_state.initial_messages(document.history),
@@ -1380,7 +1451,7 @@ fn handle(
               document.sequence_state.sequence_number,
               recovery,
               Reader,
-            ),
+            )),
           )
           cache(
             DocumentState(..state, membership_reconciled: True),
@@ -1393,10 +1464,18 @@ fn handle(
       }
     }
     Join(topic, client_id, reply) -> {
-      let existing = already_exists(storage, topic, state)
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_document(storage, topic)
-      let document = document(storage, topic, state)
-      process.send(reply, existing)
+      process.send(reply, Ok(existing))
       cache(
         state,
         Document(
@@ -1415,10 +1494,18 @@ fn handle(
       )
     }
     JoinPresence(topic, client_id, mode, reply) -> {
-      let existing = already_exists(storage, topic, state)
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_document(storage, topic)
-      let document = document(storage, topic, state)
-      process.send(reply, existing)
+      process.send(reply, Ok(existing))
       cache(
         state,
         Document(
@@ -1432,9 +1519,17 @@ fn handle(
       )
     }
     JoinSequenced(topic, client_id, data, timestamp, reply) -> {
-      let existing = already_exists(storage, topic, state)
+      use existing <- read_or_reply(
+        already_exists(storage, topic, state),
+        reply,
+        state,
+      )
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_document(storage, topic)
-      let document = document(storage, topic, state)
       let sequence_number = document.sequence_state.sequence_number + 1
       let joined =
         sequencing.client_join(
@@ -1455,12 +1550,12 @@ fn handle(
       persist_op(storage, topic, sequence_number, message)
       process.send(
         reply,
-        Joined(
+        Ok(Joined(
           existing,
           sequence_number,
           sequence_state.minimum_sequence_number,
           message,
-        ),
+        )),
       )
       cache(
         state,
@@ -1476,41 +1571,53 @@ fn handle(
         ),
       )
     }
-    Leave(topic, client_id) -> {
-      let document = document(storage, topic, state)
-      cache(
-        state,
-        Document(
-          ..document,
-          sequence_state: sequencing.client_leave(
-            document.sequence_state,
-            client_id,
-          ),
-          presence: dict.delete(document.presence, client_id),
-        ),
-      )
+    Leave(_, client_id) -> {
+      case state.document {
+        None -> continue_or_stop(state)
+        Some(document) ->
+          cache(
+            state,
+            Document(
+              ..document,
+              sequence_state: sequencing.client_leave(
+                document.sequence_state,
+                client_id,
+              ),
+              presence: dict.delete(document.presence, client_id),
+              last_touched_ms: document_state.now_ms(),
+            ),
+          )
+      }
     }
-    LeavePresence(topic, client_id) -> {
-      let document = document(storage, topic, state)
-      cache(
-        state,
-        Document(
-          ..document,
-          presence: dict.delete(document.presence, client_id),
-        ),
-      )
+    LeavePresence(_, client_id) -> {
+      case state.document {
+        None -> continue_or_stop(state)
+        Some(document) ->
+          cache(
+            state,
+            Document(
+              ..document,
+              presence: dict.delete(document.presence, client_id),
+              last_touched_ms: document_state.now_ms(),
+            ),
+          )
+      }
     }
     LeaveSequenced(topic, client_id, timestamp, reply) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       let #(document, #(sequence_number, message)) =
         sequence_leave(storage, topic, document, client_id, timestamp)
       process.send(
         reply,
-        Left(
+        Ok(Left(
           sequence_number,
           document.sequence_state.minimum_sequence_number,
           message,
-        ),
+        )),
       )
       cache(state, document)
     }
@@ -1522,7 +1629,11 @@ fn handle(
       contents,
       reply,
     ) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       case
         sequencing.assign_sequence_number(
           document.sequence_state,
@@ -1541,7 +1652,7 @@ fn handle(
           persist_op(storage, topic, sequence_number, contents)
           process.send(
             reply,
-            Assigned(sequence_number, minimum_sequence_number),
+            Ok(Assigned(sequence_number, minimum_sequence_number)),
           )
           cache(
             state,
@@ -1556,7 +1667,10 @@ fn handle(
           )
         }
         Error(_) -> {
-          process.send(reply, Rejected(document.sequence_state.sequence_number))
+          process.send(
+            reply,
+            Ok(Rejected(document.sequence_state.sequence_number)),
+          )
           actor.continue(state)
         }
       }
@@ -1569,7 +1683,11 @@ fn handle(
       build,
       reply,
     ) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       case
         sequencing.assign_sequence_number(
           document.sequence_state,
@@ -1587,7 +1705,11 @@ fn handle(
           persist_op(storage, topic, sequence_number, message)
           process.send(
             reply,
-            MessageAssigned(sequence_number, minimum_sequence_number, message),
+            Ok(MessageAssigned(
+              sequence_number,
+              minimum_sequence_number,
+              message,
+            )),
           )
           cache(
             state,
@@ -1604,7 +1726,7 @@ fn handle(
         Error(_) -> {
           process.send(
             reply,
-            MessageRejected(document.sequence_state.sequence_number),
+            Ok(MessageRejected(document.sequence_state.sequence_number)),
           )
           actor.continue(state)
         }
@@ -1620,7 +1742,11 @@ fn handle(
       handle,
       reply,
     ) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       case
         sequencing.assign_sequence_number(
           document.sequence_state,
@@ -1657,11 +1783,11 @@ fn handle(
           }
           process.send(
             reply,
-            SummaryAssigned(
+            Ok(SummaryAssigned(
               summary_sequence_number,
               response_sequence_number,
               minimum_sequence_number,
-            ),
+            )),
           )
           cache(
             state,
@@ -1683,7 +1809,7 @@ fn handle(
         Error(_) -> {
           process.send(
             reply,
-            SummaryRejected(document.sequence_state.sequence_number),
+            Ok(SummaryRejected(document.sequence_state.sequence_number)),
           )
           actor.continue(state)
         }
@@ -1697,7 +1823,11 @@ fn handle(
       build,
       reply,
     ) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       case
         sequencing.assign_sequence_number(
           document.sequence_state,
@@ -1734,13 +1864,13 @@ fn handle(
           }
           process.send(
             reply,
-            SummaryMessagesAssigned(
+            Ok(SummaryMessagesAssigned(
               summary_sequence_number,
               response_sequence_number,
               minimum_sequence_number,
               summary_message,
               response_message,
-            ),
+            )),
           )
           cache(
             state,
@@ -1762,21 +1892,24 @@ fn handle(
         Error(_) -> {
           process.send(
             reply,
-            SummaryMessagesRejected(document.sequence_state.sequence_number),
+            Ok(SummaryMessagesRejected(document.sequence_state.sequence_number)),
           )
           actor.continue(state)
         }
       }
     }
-    Clients(topic, reply) -> {
-      process.send(reply, dict.keys(document(storage, topic, state).presence))
+    Clients(_, reply) -> {
+      process.send(reply, case state.document {
+        None -> []
+        Some(document) -> dict.keys(document.presence)
+      })
       actor.continue(state)
     }
-    Roster(topic, reply) -> {
-      process.send(
-        reply,
-        dict.to_list(document(storage, topic, state).presence),
-      )
+    Roster(_, reply) -> {
+      process.send(reply, case state.document {
+        None -> []
+        Some(document) -> dict.to_list(document.presence)
+      })
       actor.continue(state)
     }
     Exists(topic, reply) -> {
@@ -1784,16 +1917,22 @@ fn handle(
       actor.continue(state)
     }
     SequenceNumber(topic, reply) -> {
-      process.send(
+      use document <- read_or_reply(
+        document(storage, topic, state),
         reply,
-        document(storage, topic, state).sequence_state.sequence_number,
+        state,
       )
+      process.send(reply, Ok(document.sequence_state.sequence_number))
       actor.continue(state)
     }
     InitializeSummary(topic, handle, sequence_number, reply) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_summary(storage, topic, handle, sequence_number)
-      process.send(reply, Nil)
+      process.send(reply, Ok(Nil))
       cache(
         state,
         Document(
@@ -1807,27 +1946,37 @@ fn handle(
       )
     }
     SetSummary(topic, handle, sequence_number, reply) -> {
-      let document = document(storage, topic, state)
+      use document <- read_or_reply(
+        document(storage, topic, state),
+        reply,
+        state,
+      )
       persist_summary(storage, topic, handle, sequence_number)
-      process.send(reply, Nil)
+      process.send(reply, Ok(Nil))
       cache(state, Document(..document, summary: #(handle, sequence_number)))
     }
-    UpdateClientReferenceSequenceNumber(
-      topic,
-      client_id,
-      reference_sequence_number,
-    ) -> {
-      let document = document(storage, topic, state)
-      case
-        sequencing.update_client_rsn(
-          document.sequence_state,
-          client_id,
-          reference_sequence_number,
-        )
-      {
-        Error(_) -> actor.continue(state)
-        Ok(sequence_state) ->
-          cache(state, Document(..document, sequence_state: sequence_state))
+    UpdateClientReferenceSequenceNumber(_, client_id, reference_sequence_number) -> {
+      case state.document {
+        None -> continue_or_stop(state)
+        Some(document) ->
+          case
+            sequencing.update_client_rsn(
+              document.sequence_state,
+              client_id,
+              reference_sequence_number,
+            )
+          {
+            Error(_) -> actor.continue(state)
+            Ok(sequence_state) ->
+              cache(
+                state,
+                Document(
+                  ..document,
+                  sequence_state: sequence_state,
+                  last_touched_ms: document_state.now_ms(),
+                ),
+              )
+          }
       }
     }
     Sweep ->

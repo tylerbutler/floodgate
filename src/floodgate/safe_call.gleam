@@ -55,7 +55,7 @@ pub fn call(
           })
           let reply = process.new_subject()
           let deadline = now_ms() + timeout
-          process.send(subject, make_request(reply))
+          send_to_subject_owner(subject, target, make_request(reply))
           let selected =
             process.new_selector()
             |> process.select_map(reply, Reply)
@@ -123,3 +123,11 @@ fn exit_reason(down: process.Down) -> process.ExitReason {
 // the repository's existing monotonic clock export for deadline comparisons.
 @external(erlang, "floodgate_ffi", "now_ms")
 fn now_ms() -> Int
+
+// Keep the subject's message tag, but never resolve its name a second time.
+@external(erlang, "floodgate_ffi", "send_to_subject_owner")
+fn send_to_subject_owner(
+  subject: Subject(message),
+  target: process.Pid,
+  message: message,
+) -> Nil

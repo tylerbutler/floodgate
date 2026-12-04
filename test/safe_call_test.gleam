@@ -14,6 +14,63 @@ type Message {
   Flush(process.Subject(Nil))
 }
 
+type Mutation {
+  Record(process.Subject(process.Pid))
+}
+
+pub fn named_replacement_never_receives_an_unmonitored_request_test() -> Nil {
+  let name = process.new_name("safe_call_replacement")
+  let old =
+    actor.new(0)
+    |> actor.on_message(fn(writes, message) {
+      let Record(reply) = message
+      process.send(reply, process.self())
+      actor.continue(writes + 1)
+    })
+    |> actor.named(name)
+    |> actor.start
+    |> should.be_ok
+  use <- exception.defer(fn() {
+    process.unlink(old.pid)
+    process.kill(old.pid)
+  })
+  let entered = process.new_subject()
+  let finished = process.new_subject()
+  let _caller =
+    process.spawn_unlinked(fn() {
+      process.send(
+        finished,
+        safe_call.call(process.named_subject(name), 5000, fn(reply) {
+          let release = process.new_subject()
+          process.send(entered, release)
+          process.receive(release, 1000) |> should.equal(Ok(Nil))
+          Record(reply)
+        }),
+      )
+    })
+  // Request construction is after resolution and monitoring, before sending.
+  let release = process.receive(entered, 1000) |> should.be_ok
+  process.unregister(name) |> should.equal(Ok(Nil))
+  let replacement =
+    actor.new(0)
+    |> actor.on_message(fn(writes, message) {
+      let Record(reply) = message
+      process.send(reply, process.self())
+      actor.continue(writes + 1)
+    })
+    |> actor.named(name)
+    |> actor.start
+    |> should.be_ok
+  use <- exception.defer(fn() {
+    process.unlink(replacement.pid)
+    process.kill(replacement.pid)
+  })
+  process.send(release, Nil)
+  // Both processes remain alive: the reply identifies exactly which one
+  // executed the mutation, without relying on ordering between senders.
+  process.receive(finished, 1000) |> should.equal(Ok(Ok(old.pid)))
+}
+
 pub fn repeated_timeouts_release_monitors_and_abandon_late_replies_test() -> Nil {
   let observed = process.new_subject()
   let target =
