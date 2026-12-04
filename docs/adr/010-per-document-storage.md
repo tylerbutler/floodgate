@@ -3,8 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-08-08
 - **Supersedes:** the single-file layout of
-  [ADR-005](005-floodgate-storage-backend.md) (shelf/WriteThrough/public-ETS all
-  stand; only "a handful of server-wide tables" changes), and closes its
+  [ADR-005](005-floodgate-storage-backend.md) (shelf/WriteThrough remain;
+  document ETS mirrors are protected), and closes its
   **known risk 2**
 - **Amended by:** [ADR-011](011-derived-summary-heads.md) (summary heads are
   derived from the pointer, recovery trusts server acks, legacy reads removed)
@@ -58,12 +58,18 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    touched it. This is a deliberate departure from ADR-005 decision 2 ("storage
    stays a value, not a process") — the `store.Backend` closure seam is
    unchanged, but there is now a process behind it, and `store.supervise` must
-   be applied to the tree before anything calls in.
+   be applied to the tree before anything calls in. Its open map is authoritative,
+   even when a registry row is missing. It also serializes all document mutations
+   and closes. Shelf tables retain their protected ETS access.
 
 5. **Resolution stays out of the actor.** Open tables are published in a public
    ETS table via `floodgate/document_registry` — the same mechanism, generalised over
    its stored value — so a hit resolves in the calling process with no message
-   hop. Only a miss pays the call.
+   hop. Reads use those handles directly; mutations always call the owner once.
+   A timeout or owner exit returns an error without replaying the mutation.
+   Readers update timestamps only if the stored handle still matches, and remove
+   stale rows only if the complete observed entry still matches. Neither operation
+   can insert a missing row or overwrite a replacement.
 
 6. **Eviction on idle, plus an open-file cap.** The owner sweeps on the same
    cadence and the same `FLOODGATE_DOC_IDLE_MS` window the document actors
@@ -73,6 +79,9 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    and is evicted before any registered table when the cap is reached.
    Missing timestamps are distinct from monotonic timestamps, which can be
    negative.
+   A failed close remains in the open map for a later sweep or cap eviction to
+   retry. The owner logs the error. A cap-driven open also returns the close error
+   rather than exceeding the cap or discarding the retained handle.
 
 7. **Reads never create unknown documents.** Opening a shelf table creates its
    DETS file, so reads pass `create: False` and miss instead. The old
@@ -83,13 +92,15 @@ tagged key space — one file, one DETS handle, one ETS mirror.
 
 ## Why this is acceptable
 
-- **Eviction cannot lose data.** `WriteThrough` already put every write on disk,
-  so closing is a cache drop and the next touch reopens the same contents.
-- **The evict/use race is safe by construction.** `shelf_ffi` wraps every ETS
+- **Closes cannot overwrite concurrent mutations.** Shelf 1.0.1 saves an ETS
+  snapshot during close, including in `WriteThrough` mode. The same owner runs
+  both operations, so no document write can occur between snapshot and rename.
+- **Reads can race eviction safely.** `shelf_ffi` wraps every ETS
   call in `try`/`catch` and returns `TableClosed`, so a caller that resolved a
   handle just before eviction gets an error rather than a crash;
-  `document_store.with_table` drops the stale row, reopens, and retries once. No lock,
-  no message hop on the hot path.
+  `document_store.with_table` conditionally drops the stale row, reopens, and retries
+  the read once. The registry FFI treats owner death as a miss, including during
+  timestamp updates.
 - **Client-supplied ids are contained.** Both path components are hex-encoded:
   reversible (`xxd -r -p` names the document), fixed alphabet, no traversal, no
   case-folding collision, no length surprise, and one code path rather than a
@@ -164,8 +175,9 @@ and extends the recovered head. See the README for its command.
 2. **File descriptors.** Each open document costs a DETS handle, a shelf
    guardian process, and an ETS table. `FLOODGATE_MAX_OPEN_DOCUMENTS` is the
    bound; the idle sweep is what normally keeps it well below.
-3. **The fragile `make_table_public` FFI** is unchanged from ADR-005 risk 1 and
-   now runs per document as well as per shared table.
+3. **One mutation mailbox.** Document writes and closes share an owner. A slow
+   disk operation can delay writes to other documents. Cached reads remain direct.
+   This change retains the pinned Shelf version and does not add sharding.
 
 ## What this closes
 

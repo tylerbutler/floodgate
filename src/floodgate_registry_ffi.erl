@@ -15,7 +15,7 @@
 %% Writes are made by the owner actor (inserts) and by each document actor
 %% deleting its own row on shutdown. See `floodgate/doc_registry`.
 -module(floodgate_registry_ffi).
--export([table_name/1, new/1, insert/3, lookup/2, delete/2, size/1]).
+-export([table_name/1, new/1, insert/3, touch/4, lookup/2, delete/2, delete_if/3, size/1]).
 
 %% A `process.Name` is already an atom; this only drops its phantom type so the
 %% registry can be generic over the value it stores rather than over whatever
@@ -34,8 +34,27 @@ new(Name) ->
   end.
 
 insert(Name, Key, Value) ->
-  ets:insert(Name, {Key, Value}),
-  nil.
+  try ets:insert(Name, {Key, Value}) of
+    _ -> nil
+  catch
+    error:badarg -> nil
+  end.
+
+%% Update only the current handle's timestamp. Comparing the complete handle
+%% includes its table generation, so a stale reader cannot touch a replacement.
+%% select_replace never inserts a missing row. Keep supplied terms in const
+%% expressions: even '$1' and '_' inside handles or keys are literal data.
+touch(Name, Key, Handle, Timestamp) ->
+  MatchSpec = [
+    {{Key, {'$2', '_'}},
+     [{'=:=', '$2', {const, Handle}}],
+     [{{Key, {{'$2', {const, Timestamp}}}}}]}
+  ],
+  try ets:select_replace(Name, MatchSpec) of
+    _ -> nil
+  catch
+    error:badarg -> nil
+  end.
 
 lookup(Name, Key) ->
   %% The table is gone only if the owner died and its RestForOne sibling has not
@@ -49,6 +68,20 @@ lookup(Name, Key) ->
 
 delete(Name, Key) ->
   try ets:delete(Name, Key) of
+    _ -> nil
+  catch
+    error:badarg -> nil
+  end.
+
+%% Compare and delete in one atomic operation. ExpectedValue is generic and
+%% may contain match-spec variables, so compare it as a constant, not a pattern.
+delete_if(Name, Key, ExpectedValue) ->
+  MatchSpec = [
+    {{Key, '$2'},
+     [{'=:=', '$2', {const, ExpectedValue}}],
+     [true]}
+  ],
+  try ets:select_delete(Name, MatchSpec) of
     _ -> nil
   catch
     error:badarg -> nil

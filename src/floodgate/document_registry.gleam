@@ -60,6 +60,16 @@ pub fn insert(registry: Registry(value), topic: String, value: value) -> Nil {
   do_insert(registry.table, topic, value)
 }
 
+/// Refresh only the matching table generation; never insert a missing row.
+pub fn touch(
+  registry: Registry(#(handle, Int)),
+  topic: String,
+  handle: handle,
+  timestamp: Int,
+) -> Nil {
+  do_touch(registry.table, topic, handle, timestamp)
+}
+
 /// Resolve a document's stored value. A miss means "nothing registered", not
 /// "no document" — the document may be entirely cold, in which case callers
 /// that only read answer from storage instead of starting an actor, and
@@ -70,6 +80,15 @@ pub fn lookup(registry: Registry(value), topic: String) -> Result(value, Nil) {
 
 pub fn delete(registry: Registry(value), topic: String) -> Nil {
   do_delete(registry.table, topic)
+}
+
+/// Remove a stale observation without deleting a replacement.
+pub fn delete_if(
+  registry: Registry(value),
+  topic: String,
+  expected: value,
+) -> Nil {
+  do_delete_if(registry.table, topic, expected)
 }
 
 /// How many documents currently have a row. Read straight from ETS, so this
@@ -87,11 +106,17 @@ fn new(table: Atom) -> Nil
 @external(erlang, "floodgate_registry_ffi", "insert")
 fn do_insert(table: Atom, topic: String, value: value) -> Nil
 
+@external(erlang, "floodgate_registry_ffi", "touch")
+fn do_touch(table: Atom, topic: String, handle: handle, timestamp: Int) -> Nil
+
 @external(erlang, "floodgate_registry_ffi", "lookup")
 fn do_lookup(table: Atom, topic: String) -> Result(value, Nil)
 
 @external(erlang, "floodgate_registry_ffi", "delete")
 fn do_delete(table: Atom, topic: String) -> Nil
+
+@external(erlang, "floodgate_registry_ffi", "delete_if")
+fn do_delete_if(table: Atom, topic: String, expected: value) -> Nil
 
 @external(erlang, "floodgate_registry_ffi", "size")
 fn do_size(table: Atom) -> Int

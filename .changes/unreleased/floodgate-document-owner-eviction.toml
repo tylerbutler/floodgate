@@ -1,0 +1,8 @@
+package = "floodgate"
+kind = "Fixed"
+body = """
+Document eviction no longer races acknowledged writes. The table owner serializes
+mutations and closes, retains failed closes for retry, and returns storage errors
+instead of opening duplicate handles. Stale registry readers cannot replace or
+delete a reopened document's handle, and owner death does not crash registry touches.
+"""
