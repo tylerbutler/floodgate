@@ -1213,6 +1213,28 @@ fn submit_writable_ops(
                   broadcasts,
                 )
               }
+            // Only the server writes these. A client-sent `join` or `leave`
+            // has no `data`, so Fluid's protocol handler throws while parsing
+            // it, and peers trust summary results by type alone. Once stored,
+            // such an op would break every later load of the document.
+            "join"
+            | "leave"
+            | "summaryAck"
+            | "summaryNack"
+            | "noClient"
+            | "control" -> #(
+              [
+                sequence_nack(
+                  document_session,
+                  assigns.topic,
+                  Some(op),
+                  400,
+                  "Invalid message type",
+                ),
+                ..nacks
+              ],
+              broadcasts,
+            )
             _ ->
               case
                 session.submit_message(
