@@ -79,8 +79,10 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    and is evicted before any registered table when the cap is reached.
    Missing timestamps are distinct from monotonic timestamps, which can be
    negative.
-   A failed close remains in the open map for a later sweep or cap eviction to
-   retry. The owner logs the error. A cap-driven open also returns the close error
+   A failed close retains a live table in the open map for a later sweep or cap
+   eviction to retry. If Shelf has already deleted ETS, the owner removes the
+   handle so the next request can reopen the file. Both paths preserve and log
+   the original error. A cap-driven open also returns the close error
    rather than exceeding the cap or discarding the retained handle.
 
 7. **Reads never create unknown documents.** Opening a shelf table creates its

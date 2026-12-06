@@ -367,7 +367,7 @@ fn last_used(state: OwnerState, topic: String) -> Option(Int) {
   }
 }
 
-/// Failed closes remain owned and are retried by a later sweep or cap eviction.
+/// Failed closes retain live tables for a later sweep or cap eviction to retry.
 fn close_all(state: OwnerState, topics: List(String)) -> OwnerState {
   list.fold(topics, state, fn(state, topic) {
     let #(state, _) = close_one(state, topic)
@@ -382,18 +382,34 @@ fn close_one(
   case dict.get(state.open, topic) {
     Error(Nil) -> #(state, Ok(Nil))
     Ok(table) -> {
-      case set.close(table) {
-        Ok(Nil) | Error(shelf.TableClosed) -> {
+      let outcome = set.close(table)
+      case outcome {
+        Error(shelf.TableClosed) | Ok(Nil) -> Nil
+        Error(error) -> log_close_failure(topic, error)
+      }
+      let #(closed, outcome) = close_status(table, outcome)
+      let state = case closed {
+        True -> {
           // Only this owner can publish a replacement.
           document_registry.delete(state.document_store.registry, topic)
-          #(OwnerState(..state, open: dict.delete(state.open, topic)), Ok(Nil))
+          OwnerState(..state, open: dict.delete(state.open, topic))
         }
-        Error(error) -> {
-          log_close_failure(topic, error)
-          #(state, Error(error))
-        }
+        False -> state
       }
+      #(state, outcome)
     }
+  }
+}
+
+/// Shelf may tear down ETS before returning a final DETS close error.
+@internal
+pub fn close_status(
+  table: Table,
+  outcome: Result(Nil, shelf.ShelfError),
+) -> #(Bool, Result(Nil, shelf.ShelfError)) {
+  case outcome {
+    Ok(Nil) | Error(shelf.TableClosed) -> #(True, Ok(Nil))
+    Error(_) -> #(set.size(table) == Error(shelf.TableClosed), outcome)
   }
 }
 

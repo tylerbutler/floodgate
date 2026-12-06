@@ -5,7 +5,6 @@ import floodgate/document_state
 import floodgate/document_store
 import floodgate/git
 import floodgate/memory_store
-import floodgate/safe_call
 import floodgate/session
 import floodgate/shelf_store
 import floodgate/store
@@ -664,21 +663,46 @@ pub fn document_store_timed_out_dispatch_is_not_replayed_test() -> Nil {
   let subject =
     document_store_name(owner) |> should.be_ok |> process.named_subject
   let topic = store.topic("timeout", "doc")
-  let dispatched = process.new_subject()
-  with_suspended_document_owner(owner, fn() {
-    safe_call.call(subject, 5, fn(reply) {
-      process.send(dispatched, Nil)
-      document_store.Put(topic, #("o", "1"), "once", reply)
+  let finished = process.new_subject()
+  let ready = process.new_subject()
+  let worker =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      process.send(ready, release)
+      process.receive(release, 5000) |> should.be_ok
+      process.send(finished, document_store.put_op(documents, topic, 1, "once"))
     })
-    |> should.equal(Error(safe_call.Timeout))
-    pending_put(owner) |> should.be_true
+  use <- exception.defer(fn() { process.kill(worker) })
+  let release = process.receive(ready, 5000) |> should.be_ok
+  with_suspended_document_owner(owner, fn() {
+    process.send(release, Nil)
+    runtime.await(fn() { pending_put(owner) }, 100)
+    process.receive(finished, 15_000)
+    |> should.be_ok
+    |> should.equal(Error(Nil))
+    pending_put_count(owner) |> should.equal(1)
   })
   let barrier = process.new_subject()
   process.send(subject, document_store.Open(topic, False, barrier))
   process.receive(barrier, 5000) |> should.be_ok |> should.be_ok
   document_store.get_ops(documents, topic) |> should.equal(Ok([#(1, "once")]))
-  process.receive(dispatched, 1000) |> should.equal(Ok(Nil))
-  process.receive(dispatched, 0) |> should.equal(Error(Nil))
+}
+
+pub fn document_store_distinguishes_live_and_torn_down_close_failures_test() -> Nil {
+  let table =
+    open_table(
+      unique_directory(),
+      "floodgate_close_status",
+      "close.dets",
+      string_pair_key(),
+    )
+  let failure = Error(shelf.FileError("close failed"))
+  document_store.close_status(table, failure)
+  |> should.equal(#(False, failure))
+  set.close(table) |> should.equal(Ok(Nil))
+  // Model Shelf's finalization: the error is returned after ETS is deleted.
+  document_store.close_status(table, failure)
+  |> should.equal(#(True, failure))
 }
 
 fn with_suspended_document_owner(owner: process.Pid, run: fn() -> a) -> a {
@@ -717,6 +741,9 @@ fn table_protected(table: document_store.Table) -> Bool
 
 @external(erlang, "document_store_test_support_ffi", "pending_put")
 fn pending_put(owner: process.Pid) -> Bool
+
+@external(erlang, "document_store_test_support_ffi", "pending_put_count")
+fn pending_put_count(owner: process.Pid) -> Int
 
 @external(erlang, "document_store_test_support_ffi", "block_snapshot")
 fn block_snapshot(path: String) -> Nil
