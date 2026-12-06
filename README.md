@@ -120,6 +120,27 @@ To publish a server release, see [RELEASING.md](RELEASING.md).
 | `FLOODGATE_PUBLIC_URL` | `http://localhost:<port>` | Externally reachable base URL |
 | `FLOODGATE_ALLOWED_ORIGINS` | *(same-origin)* | Comma-separated allow-list, or `*` |
 
+Environment names and results use UTF-8 at the Gleam boundary. The getter
+preserves the native Unicode text decoded by OTP. Missing or empty values,
+malformed UTF-8 name inputs, and decoded values that cannot be encoded as
+Unicode select the supplied default. The internal environment setter rejects
+malformed UTF-8 names or values before changing a value. Invalid OS names or
+values (for example, NUL) still raise `badarg`.
+
+**Limitation:** This is a decoded-value contract, not native-byte validation.
+OTP 28 returns malformed native UTF-8 as a byte list without a fallback marker.
+Floodgate preserves that list as decoded text: a raw `FF` byte becomes U+00FF
+(`ÿ`), and truncated UTF-8 also becomes text instead of selecting the default.
+The supported OTP environment APIs do not expose the original bytes or the
+fallback status. Supply valid native Unicode configuration; do not rely on
+malformed native bytes to select defaults.
+
+Failed document initialization and head-ref probes do not retain empty session
+actors, even when `FLOODGATE_DOC_IDLE_MS=0`. Failed recovery or membership reads
+return an unavailable result instead of crashing the document actor. Calls to a
+named actor stay bound to the PID that was monitored; a replacement cannot
+receive a request intended for the previous process.
+
 ### Limits
 
 `FLOODGATE_ALLOWED_ORIGINS` applies to **both** socket endpoints. Non-browser clients —

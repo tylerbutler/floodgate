@@ -7,6 +7,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/list
+import gleam/option.{type Option}
 import gleam/string
 import gleeunit/should
 
@@ -24,6 +25,10 @@ pub fn monitor_count() -> Int {
 pub fn message_count() -> Int {
   messages() |> list.length
 }
+
+/// Snapshot of a local process mailbox length. A vanished process is absent.
+@external(erlang, "runtime_test_support_ffi", "message_count_for")
+pub fn message_count_for(pid: process.Pid) -> Result(Int, Nil)
 
 pub fn named_processes(prefix: String) -> List(process.Pid) {
   processes()
@@ -109,3 +114,36 @@ pub fn suspend(pid: process.Pid) -> Bool
 
 @external(erlang, "erlang", "resume_process")
 pub fn resume(pid: process.Pid) -> Bool
+
+/// Run a synchronous callback with one environment key set or unset.
+/// Restore the original decoded OS text, including absent versus empty, on
+/// return or exception. OTP fallback cannot preserve malformed native bytes.
+/// Do not access this key concurrently or kill the caller.
+/// Use unique keys except when a configuration test requires a fixed name.
+@external(erlang, "runtime_test_support_ffi", "with_environment")
+pub fn with_environment(
+  name: String,
+  value: Option(String),
+  run: fn() -> a,
+) -> a
+
+@external(erlang, "runtime_test_support_ffi", "environment_present")
+pub fn environment_present(name: String) -> Bool
+
+/// Compare decoded Unicode directly with the OS, not through the getter.
+@external(erlang, "runtime_test_support_ffi", "environment_equals")
+pub fn environment_equals(name: String, value: String) -> Bool
+
+@external(erlang, "runtime_test_support_ffi", "unique_environment_name")
+pub fn unique_environment_name() -> String
+
+/// Test invalid UTF-8 without claiming that the byte sequences are Strings.
+/// Only error:badarg becomes Error(Nil); other process failures propagate.
+@external(erlang, "runtime_test_support_ffi", "try_setenv")
+pub fn try_setenv(name: BitArray, value: BitArray) -> Result(Nil, Nil)
+
+/// Unix-only inherited native-byte probe in isolated child VMs. No host
+/// environment writes. Success is the getter's UTF-8 output; failures retain
+/// child output as bytes, or return a fixed diagnostic. Other defects propagate.
+@external(erlang, "runtime_test_support_ffi", "native_environment_value")
+pub fn native_environment_value(value: BitArray) -> Result(BitArray, BitArray)

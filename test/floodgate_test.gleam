@@ -21,6 +21,7 @@ import gleam/uri
 import gleeunit
 import gleeunit/should
 import mist
+import runtime_test_support as runtime
 import signet/claims
 import signet/types
 import summary_fixture
@@ -1019,8 +1020,7 @@ pub fn unavailable_initial_summary_is_not_acknowledged_as_created_test() -> Nil 
   })
   |> should.equal(Error(Nil))
   store.has_document(backend, topic) |> should.equal(Ok(False))
-  let assert Ok(owner) = session.document_owner(document_session, topic)
-  process.is_alive(owner) |> should.be_true
+  runtime.await(fn() { session.cached_documents(document_session) == 0 }, 100)
 }
 
 pub fn unavailable_cold_reads_do_not_return_empty_state_test() -> Nil {
