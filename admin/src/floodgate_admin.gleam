@@ -14,8 +14,8 @@ import lustre/element/html
 import lustre/event
 import modem
 
-@external(javascript, "./floodgate_admin_ffi.mjs", "get_query_param")
-fn get_query_param(name: String) -> Option(String)
+@external(javascript, "./floodgate_admin_ffi.mjs", "take_query_param")
+fn take_query_param(name: String) -> Option(String)
 
 @external(javascript, "./floodgate_admin_ffi.mjs", "navigate_to")
 fn do_navigate_to(url: String) -> Nil
@@ -55,6 +55,10 @@ pub type Model {
     route: Route,
     user: Option(User),
     session_token: Option(String),
+    // Logout attempts must not invalidate requests for the active session.
+    authentication_revision: Int,
+    session_revision: Int,
+    page_revision: Int,
     password_authentication: Bool,
     login: login.Model,
     register: register.Model,
@@ -64,7 +68,7 @@ pub type Model {
     tenant_detail: tenant_detail.Model,
     document_list: document_list.Model,
     document_detail: document_detail.Model,
-    flash_message: Option(String),
+    flash_message: Option(Flash),
     /// Route the operator was on when a protected call failed with 401/403, so
     /// re-authentication can return them there instead of always the dashboard.
     return_to: Option(Route),
@@ -75,22 +79,26 @@ pub type User {
   User(id: String, email: String, display_name: String)
 }
 
+pub type Flash {
+  Success(String)
+  Failure(String)
+}
+
 @internal
 pub fn init(_flags: Nil) -> #(Model, Effect(Message)) {
   // Restore a bearer token when present. Floodgate also uses an HttpOnly
   // session cookie, so without a token we probe `/api/auth/me` without an
   // Authorization header and let the browser send that cookie.
-  let #(session_token, authentication_effect) = case get_query_param("token") {
+  let session_token = case take_query_param("token") {
     Some(token) -> {
       save_token(token)
-      #(Some(token), api.get_me(token, MeResponse))
+      Some(token)
     }
-    None ->
-      case load_token() {
-        Some(token) -> #(Some(token), api.get_me(token, MeResponse))
-        None -> #(None, api.get_me("", MeResponse))
-      }
+    None -> load_token()
   }
+  let authentication_effect =
+    api.get_me(option.unwrap(session_token, ""), MeResponse)
+    |> effect.map(ApiResponse(SessionRequest(0), _))
 
   // Parse the initial route from the current URL path,
   // applying auth guards for protected routes
@@ -112,6 +120,9 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Message)) {
       route: initial_route,
       user: None,
       session_token: session_token,
+      authentication_revision: 0,
+      session_revision: 0,
+      page_revision: 0,
       password_authentication: False,
       login: login.init(),
       register: register.init(),
@@ -150,11 +161,24 @@ pub type Message {
   TenantDetailMessage(tenant_detail.Message)
   DocumentListMessage(document_list.Message)
   DocumentDetailMessage(document_detail.Message)
+  ApiResponse(RequestScope, Response)
+  AuthenticationConfigResponse(Result(api.AuthenticationConfig, api.ApiError))
+  DismissFlash
+  Logout
+}
+
+pub type RequestScope {
+  // Session identity survives navigation; page identity changes even on A -> B -> A.
+  SessionRequest(revision: Int)
+  PageRequest(session_revision: Int, page_revision: Int)
+}
+
+pub type Response {
+  TenantDetailEffectResponse(tenant_detail.Message)
   // Auth API responses
   LoginResponse(Result(api.AuthenticationResponse, api.ApiError))
   RegisterResponse(Result(api.AuthenticationResponse, api.ApiError))
   MeResponse(Result(api.User, api.ApiError))
-  AuthenticationConfigResponse(Result(api.AuthenticationConfig, api.ApiError))
   LogoutResponse(Result(api.LogoutResponse, api.ApiError))
   // Tenant API responses
   TenantsResponse(Result(api.TenantList, api.ApiError))
@@ -175,8 +199,6 @@ pub type Message {
   GitBlobResponse(Result(api.GitBlobResponse, api.ApiError))
   GitTreeResponse(Result(api.GitTreeResponse, api.ApiError))
   GitCommitResponse(Result(api.GitCommitResponse, api.ApiError))
-  DismissFlash
-  Logout
 }
 
 fn on_url_change(uri: Uri) -> Message {
@@ -201,8 +223,8 @@ fn is_protected_route(route: Route) -> Bool {
 
 /// Data to fetch when a protected route becomes active. Shared by URL changes
 /// and post-authentication navigation so both paths load identically.
-fn load_for_route(route: Route, token: String) -> Effect(Message) {
-  case route {
+fn load_for_route(model: Model, token: String) -> Effect(Message) {
+  let pending = case model.route {
     router.Dashboard -> api.list_tenants(token, DashboardTenantsResponse)
     router.Tenants -> api.list_tenants(token, TenantsResponse)
     router.TenantDetail(id) -> api.get_tenant(token, id, GetTenantResponse)
@@ -213,10 +235,25 @@ fn load_for_route(route: Route, token: String) -> Effect(Message) {
     | router.TenantNew
     | router.NotFound -> effect.none()
   }
+  effect.map(pending, ApiResponse(page_request(model), _))
+}
+
+fn page_request(model: Model) -> RequestScope {
+  PageRequest(model.session_revision, model.page_revision)
+}
+
+fn is_current_request(model: Model, scope: RequestScope) -> Bool {
+  case scope {
+    SessionRequest(revision) -> revision == model.authentication_revision
+    PageRequest(session_revision, page_revision) ->
+      session_revision == model.session_revision
+      && page_revision == model.page_revision
+  }
 }
 
 /// Reset the page sub-model a route owns to its initial state on entry.
 fn reset_page_for_route(model: Model, route: Route) -> Model {
+  let model = Model(..model, page_revision: model.page_revision + 1)
   case route {
     router.Tenants -> Model(..model, route:, tenants: tenant.init())
     router.TenantNew -> Model(..model, route:, tenant_new: tenant_new.init())
@@ -286,6 +323,8 @@ fn expire_session(model: Model) -> #(Model, Effect(Message)) {
       ..model,
       user: None,
       session_token: None,
+      authentication_revision: model.authentication_revision + 1,
+      session_revision: model.session_revision + 1,
       route: router.Login,
       login: login_model,
       return_to: return_to,
@@ -323,6 +362,8 @@ fn enter_session(
       ..model,
       user: Some(user),
       session_token: Some(token),
+      authentication_revision: model.authentication_revision + 1,
+      session_revision: model.session_revision + 1,
       login: login.init(),
       register: register.init(),
       return_to: None,
@@ -331,7 +372,7 @@ fn enter_session(
   #(
     model,
     effect.batch([
-      load_for_route(target, token),
+      load_for_route(model, token),
       modem.push(router.to_path(target), None, None),
       title_effect(target),
     ]),
@@ -346,6 +387,10 @@ fn enter_session(
 pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
   case message {
     OnRouteChange(route) -> {
+      let model = case model.session_token, is_protected_route(route) {
+        None, True -> Model(..model, return_to: Some(route))
+        _, _ -> model
+      }
       // Redirect to login if not authenticated and trying to access protected route
       let route = case route {
         router.Register ->
@@ -371,11 +416,11 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       case route_changed {
         False -> #(model, title)
         True -> {
+          let model = reset_page_for_route(model, route)
           let load = case model.session_token {
-            Some(token) -> load_for_route(route, token)
+            Some(token) -> load_for_route(model, token)
             None -> effect.none()
           }
-          let model = reset_page_for_route(model, route)
           #(model, effect.batch([load, title]))
         }
       }
@@ -388,7 +433,12 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       // the click is acknowledged before the browser leaves the page.
       let login_model = login.start_github_redirect(model.login)
       #(
-        Model(..model, login: login_model),
+        Model(
+          ..model,
+          login: login_model,
+          authentication_revision: model.authentication_revision + 1,
+          session_revision: model.session_revision + 1,
+        ),
         effect.from(fn(_dispatch) { do_navigate_to("/auth/github") }),
       )
     }
@@ -406,10 +456,25 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       // Check if there's a pending submission
       case login.get_pending_submit(login_model) {
         Some(data) -> {
+          let model =
+            Model(
+              ..model,
+              authentication_revision: model.authentication_revision + 1,
+              session_revision: model.session_revision + 1,
+            )
           // Start loading and make API call
           let login_model = login.start_loading(login_model)
           let api_effect = api.login(data.email, data.password, LoginResponse)
-          #(Model(..model, login: login_model), api_effect)
+          #(
+            Model(..model, login: login_model),
+            effect.batch([
+              effect,
+              effect.map(api_effect, ApiResponse(
+                SessionRequest(model.authentication_revision),
+                _,
+              )),
+            ]),
+          )
         }
         None -> #(Model(..model, login: login_model), effect)
       }
@@ -423,6 +488,12 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       // Check if there's a pending submission
       case register.get_pending_submit(register_model) {
         Some(data) -> {
+          let model =
+            Model(
+              ..model,
+              authentication_revision: model.authentication_revision + 1,
+              session_revision: model.session_revision + 1,
+            )
           // Start loading and make API call
           let register_model = register.start_loading(register_model)
           let api_effect =
@@ -432,7 +503,16 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
               data.display_name,
               RegisterResponse,
             )
-          #(Model(..model, register: register_model), api_effect)
+          #(
+            Model(..model, register: register_model),
+            effect.batch([
+              effect,
+              effect.map(api_effect, ApiResponse(
+                SessionRequest(model.authentication_revision),
+                _,
+              )),
+            ]),
+          )
         }
         None -> #(Model(..model, register: register_model), effect)
       }
@@ -455,7 +535,11 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
           case model.session_token {
             Some(token) -> #(
               Model(..model, tenants: tenants_model),
-              api.list_tenants(token, TenantsResponse),
+              effect.batch([
+                mapped_effect,
+                api.list_tenants(token, TenantsResponse)
+                  |> effect.map(ApiResponse(page_request(model), _)),
+              ]),
             )
             None -> #(Model(..model, tenants: tenants_model), mapped_effect)
           }
@@ -482,7 +566,13 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         Some(name), Some(token) -> {
           let tenant_new_model = tenant_new.start_loading(tenant_new_model)
           let api_effect = api.create_tenant(token, name, CreateTenantResponse)
-          #(Model(..model, tenant_new: tenant_new_model), api_effect)
+          #(
+            Model(..model, tenant_new: tenant_new_model),
+            effect.batch([
+              mapped_effect,
+              effect.map(api_effect, ApiResponse(page_request(model), _)),
+            ]),
+          )
         }
         None, None | None, Some(_) | Some(_), None -> #(
           Model(..model, tenant_new: tenant_new_model),
@@ -494,7 +584,10 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
     TenantDetailMessage(detail_message) -> {
       let #(detail_model, detail_effect) =
         tenant_detail.update(model.tenant_detail, detail_message)
-      let mapped_effect = effect.map(detail_effect, TenantDetailMessage)
+      let mapped_effect =
+        effect.map(detail_effect, fn(message) {
+          ApiResponse(page_request(model), TenantDetailEffectResponse(message))
+        })
 
       case
         tenant_detail.get_pending_regenerate(detail_model),
@@ -510,7 +603,13 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
               slot,
               fn(result) { RegenerateSecretResponse(slot, result) },
             )
-          #(Model(..model, tenant_detail: detail_model), api_effect)
+          #(
+            Model(..model, tenant_detail: detail_model),
+            effect.batch([
+              mapped_effect,
+              effect.map(api_effect, ApiResponse(page_request(model), _)),
+            ]),
+          )
         }
         None, None | None, Some(_) | Some(_), None -> {
           case
@@ -526,7 +625,13 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
                   detail_model.tenant_id,
                   DeleteTenantResponse,
                 )
-              #(Model(..model, tenant_detail: detail_model), api_effect)
+              #(
+                Model(..model, tenant_detail: detail_model),
+                effect.batch([
+                  mapped_effect,
+                  effect.map(api_effect, ApiResponse(page_request(model), _)),
+                ]),
+              )
             }
             False, None | False, Some(_) | True, None -> #(
               Model(..model, tenant_detail: detail_model),
@@ -536,6 +641,94 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         }
       }
     }
+
+    // The server does not implement the document/git inspector API.
+    DocumentListMessage(_) | DocumentDetailMessage(_) -> #(model, effect.none())
+
+    Logout -> {
+      let model =
+        Model(
+          ..model,
+          authentication_revision: model.authentication_revision + 1,
+        )
+      #(
+        model,
+        api.logout(option.unwrap(model.session_token, ""), LogoutResponse)
+          |> effect.map(ApiResponse(
+            SessionRequest(model.authentication_revision),
+            _,
+          )),
+      )
+    }
+
+    ApiResponse(scope, response) ->
+      case is_current_request(model, scope) {
+        False -> #(model, effect.none())
+        True -> update_response(model, response)
+      }
+
+    AuthenticationConfigResponse(Ok(configuration)) -> {
+      let route = case model.route {
+        router.Register ->
+          case configuration.password_authentication {
+            True -> router.Register
+            False -> router.Login
+          }
+        _ -> model.route
+      }
+      #(
+        Model(
+          ..model,
+          password_authentication: configuration.password_authentication,
+          route: route,
+        ),
+        case route != model.route {
+          True ->
+            effect.batch([
+              modem.push("/admin/login", None, None),
+              title_effect(route),
+            ])
+          False -> effect.none()
+        },
+      )
+    }
+
+    AuthenticationConfigResponse(Error(error)) -> {
+      let route = case model.route {
+        router.Register -> router.Login
+        _ -> model.route
+      }
+      #(
+        Model(
+          ..model,
+          password_authentication: False,
+          route: route,
+          login: login.set_error(
+            model.login,
+            "Couldn't check authentication options. Password sign-in is unavailable. "
+              <> api.error_message(error),
+          ),
+        ),
+        case route != model.route {
+          True ->
+            effect.batch([
+              modem.push(router.to_path(route), None, None),
+              title_effect(route),
+            ])
+          False -> effect.none()
+        },
+      )
+    }
+  }
+}
+
+fn update_response(
+  model: Model,
+  response: Response,
+) -> #(Model, Effect(Message)) {
+  case response {
+    TenantDetailEffectResponse(message) ->
+      update(model, TenantDetailMessage(message))
 
     LoginResponse(Ok(response)) -> {
       save_token(response.token)
@@ -587,83 +780,66 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
           display_name: api_user.display_name,
         )
       let token = option.unwrap(model.session_token, "")
+      let model = case is_protected_route(model.route) {
+        True -> Model(..model, return_to: Some(model.route))
+        False -> model
+      }
       enter_session(model, user, token)
     }
 
     MeResponse(Error(error)) -> {
       // Only a genuine auth failure means the token is bad. A transient network
       // or server error should not discard a token that may still be valid.
-      case api.is_session_expired(error) {
-        True -> expire_session(model)
-        False -> #(model, effect.none())
-      }
-    }
-
-    AuthenticationConfigResponse(Ok(configuration)) -> {
-      let route = case model.route {
-        router.Register ->
-          case configuration.password_authentication {
-            True -> router.Register
-            False -> router.Login
-          }
-        router.Login
-        | router.Dashboard
-        | router.Tenants
-        | router.TenantNew
-        | router.TenantDetail(_)
-        | router.DocumentList(_)
-        | router.DocumentDetail(_, _)
-        | router.NotFound -> model.route
-      }
-      let nav_effect = case route != model.route {
-        True -> modem.push("/admin/login", None, None)
-        False -> effect.none()
-      }
-      #(
-        Model(
-          ..model,
-          password_authentication: configuration.password_authentication,
-          route: route,
-        ),
-        nav_effect,
-      )
-    }
-
-    AuthenticationConfigResponse(Error(error)) -> {
-      let route = case model.route {
-        router.Register -> router.Login
-        _ -> model.route
-      }
-      #(
-        Model(
-          ..model,
-          password_authentication: False,
-          route: route,
-          login: login.set_error(
-            model.login,
-            "Couldn't check authentication options. Password sign-in is unavailable. "
-              <> api.error_message(error),
+      case api.is_session_expired(error), model.session_token {
+        True, Some(_) -> expire_session(model)
+        True, None -> #(model, effect.none())
+        False, _ -> #(
+          Model(
+            ..model,
+            login: login.set_error(
+              model.login,
+              "Couldn't check your session. " <> api.error_message(error),
+            ),
           ),
-        ),
-        case route != model.route {
-          True -> modem.push(router.to_path(route), None, None)
-          False -> effect.none()
-        },
-      )
+          effect.none(),
+        )
+      }
     }
 
-    LogoutResponse(_) -> {
+    LogoutResponse(Ok(_)) -> {
       clear_token()
       let model =
         Model(
           ..model,
           user: None,
           session_token: None,
+          authentication_revision: model.authentication_revision + 1,
+          session_revision: model.session_revision + 1,
           route: router.Login,
           flash_message: None,
+          return_to: None,
+          login: login.init(),
+          register: register.init(),
         )
-      #(model, modem.push("/admin/login", None, None))
+      #(
+        model,
+        effect.batch([
+          modem.push("/admin/login", None, None),
+          title_effect(router.Login),
+        ]),
+      )
     }
+
+    LogoutResponse(Error(error)) -> #(
+      Model(
+        ..model,
+        flash_message: Some(Failure(
+          "Couldn't sign out. Your session may still be active. "
+          <> api.error_message(error),
+        )),
+      ),
+      effect.none(),
+    )
 
     TenantsResponse(Ok(tenant_list)) -> {
       let tenant_models =
@@ -721,22 +897,27 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
           tenant_with_secrets.secret2,
         )
       let model =
+        reset_page_for_route(model, router.TenantDetail(tenant_with_secrets.id))
+      let model =
         Model(
           ..model,
           route: router.TenantDetail(tenant_with_secrets.id),
           tenant_new: tenant_new.init(),
           tenant_detail: detail_model,
-          flash_message: Some(
+          flash_message: Some(Success(
             "Tenant created. Copy both secrets before leaving this page.",
-          ),
+          )),
         )
       #(
         model,
-        modem.push(
-          router.to_path(router.TenantDetail(tenant_with_secrets.id)),
-          None,
-          None,
-        ),
+        effect.batch([
+          modem.push(
+            router.to_path(router.TenantDetail(tenant_with_secrets.id)),
+            None,
+            None,
+          ),
+          title_effect(model.route),
+        ]),
       )
     }
 
@@ -804,7 +985,7 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         <> model.tenant_detail.tenant_name
         <> ". Stored documents were not deleted."
       #(
-        Model(..model, flash_message: Some(message)),
+        Model(..model, flash_message: Some(Success(message))),
         modem.push("/admin/tenants", None, None),
       )
     }
@@ -819,9 +1000,6 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         )
       #(Model(..model, tenant_detail: detail_model), effect.none())
     }
-
-    // The server does not implement the document/git inspector API.
-    DocumentListMessage(_) | DocumentDetailMessage(_) -> #(model, effect.none())
 
     // Document list API response
     DocumentListResponse(Ok(response)) -> {
@@ -868,7 +1046,7 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
       let document_detail_model =
         document_detail.update(
           model.document_detail,
-          document_detail.DocumentLoadError("Document not found"),
+          document_detail.DocumentNotFound,
         ).0
       #(Model(..model, document_detail: document_detail_model), effect.none())
     }
@@ -998,13 +1176,6 @@ pub fn update(model: Model, message: Message) -> #(Model, Effect(Message)) {
         ).0
       #(Model(..model, document_detail: document_detail_model), effect.none())
     }
-
-    Logout -> {
-      case model.session_token {
-        Some(token) -> #(model, api.logout(token, LogoutResponse))
-        None -> update(model, LogoutResponse(Error(api.NetworkError(""))))
-      }
-    }
   }
 }
 
@@ -1112,14 +1283,18 @@ fn view_authenticated_layout(
   ])
 }
 
-fn view_flash(message: Option(String)) -> Element(Message) {
+fn view_flash(message: Option(Flash)) -> Element(Message) {
   case message {
     None -> element.none()
-    Some(message) ->
+    Some(flash) -> {
+      let #(message, style, role) = case flash {
+        Success(message) -> #(message, "alert-success", "status")
+        Failure(message) -> #(message, "alert-error", "alert")
+      }
       html.div(
         [
-          attribute.class("alert alert-success app-flash"),
-          attribute.role("status"),
+          attribute.class("alert " <> style <> " app-flash"),
+          attribute.role(role),
           attribute.aria_live("polite"),
         ],
         [
@@ -1134,6 +1309,7 @@ fn view_flash(message: Option(String)) -> Element(Message) {
           ),
         ],
       )
+    }
   }
 }
 
