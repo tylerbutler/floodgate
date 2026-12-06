@@ -14,10 +14,8 @@
 //// is *not* document-scoped (refs, tenants, admin users and sessions) stays in
 //// `shelf_store`'s shared tables.
 ////
-//// shelf gives the runtime model for free: each table is still ETS in front of
-//// DETS in `WriteThrough` mode, so reads are memory-speed and every write is
-//// durable immediately, exactly as before. The only new thing is *when* a table
-//// is open.
+//// Each table is ETS in front of DETS in `WriteThrough` mode. Reads use ETS
+//// directly; the owner serializes writes with the table's open/close lifecycle.
 ////
 //// ## Ownership
 ////
@@ -27,7 +25,7 @@
 //// processes opening the same path concurrently would otherwise build two ETS
 //// mirrors over one DETS file and diverge.
 ////
-//// Resolution does *not* go through that actor. Open tables are published in a
+//// Read resolution does *not* go through that actor. Open tables are published in a
 //// public ETS table (`floodgate/document_registry`, the same mechanism and the same
 //// reasoning as topic → document-actor lookup) so a hit is resolved in the
 //// calling process and costs no message hop. Only a miss pays the call.
@@ -46,16 +44,17 @@
 //// least recently used when `FLOODGATE_MAX_OPEN_DOCUMENTS` open files would be
 //// exceeded.
 ////
-//// Closing is only ever a cache drop: `WriteThrough` already put every write on
-//// disk, so the next touch reopens and sees exactly the same data. Eviction is
-//// deliberately *not* tied to a document actor stopping — the read-only REST
-//// paths open tables for documents that never get an actor, and one timer
+//// Mutations and closes run in the owner, with protected ETS mirrors. Shelf
+//// rewrites DETS from ETS during close even in `WriteThrough` mode; serializing
+//// those operations prevents a close snapshot from losing an acknowledged write.
+//// Eviction is deliberately *not* tied to a document actor stopping. Read-only
+//// REST paths open tables for documents that never get an actor, and one timer
 //// covers both.
 ////
-//// The eviction/use race is safe by construction rather than by locking. A
-//// caller resolves a handle from ETS and may be evicted before it uses it; shelf
+//// Reads remain outside the owner. A caller resolves a handle from ETS and may
+//// be evicted before it uses it; shelf
 //// wraps every ETS call and returns `TableClosed` rather than crashing, so
-//// `with_table` drops the stale row, reopens, and retries once.
+//// `with_table` conditionally drops the stale row, reopens, and retries once.
 ////
 //// ## File layout
 ////
@@ -111,6 +110,12 @@ pub type Message {
     topic: String,
     create: Bool,
     reply: Subject(Result(Table, shelf.ShelfError)),
+  )
+  Put(
+    topic: String,
+    key: #(String, String),
+    value: String,
+    reply: Subject(Result(Nil, shelf.ShelfError)),
   )
   /// Close tables untouched for a full idle window.
   Sweep
@@ -252,33 +257,17 @@ fn handle(
 ) -> actor.Next(OwnerState, Message) {
   case message {
     Open(topic, create, reply) -> {
-      // Re-check under serialization: another caller may have opened this
-      // document while the message sat in the mailbox.
-      case document_registry.lookup(state.document_store.registry, topic) {
-        Ok(#(table, _last_used)) -> {
-          process.send(reply, Ok(table))
-          actor.continue(state)
-        }
-        Error(Nil) -> {
-          let state = enforce_max_open(state)
-          case open_table(state.document_store.data_directory, topic, create) {
-            Error(error) -> {
-              process.send(reply, Error(error))
-              actor.continue(state)
-            }
-            Ok(table) -> {
-              document_registry.insert(state.document_store.registry, topic, #(
-                table,
-                now_ms(),
-              ))
-              process.send(reply, Ok(table))
-              actor.continue(
-                OwnerState(..state, open: dict.insert(state.open, topic, table)),
-              )
-            }
-          }
-        }
-      }
+      let #(state, table) = acquire(state, topic, create)
+      process.send(reply, table)
+      actor.continue(state)
+    }
+    Put(topic, key, value, reply) -> {
+      let #(state, table) = acquire(state, topic, True)
+      process.send(reply, {
+        use table <- result.try(table)
+        set.insert(into: table, key:, value:)
+      })
+      actor.continue(state)
     }
     Sweep -> {
       let cutoff = now_ms() - state.idle_ms
@@ -303,15 +292,54 @@ fn handle(
   }
 }
 
+/// The owner's map is authoritative even when a reader removed a stale row.
+fn acquire(
+  state: OwnerState,
+  topic: String,
+  create: Bool,
+) -> #(OwnerState, Result(Table, shelf.ShelfError)) {
+  case dict.get(state.open, topic) {
+    Ok(table) -> {
+      document_registry.insert(state.document_store.registry, topic, #(
+        table,
+        now_ms(),
+      ))
+      #(state, Ok(table))
+    }
+    Error(Nil) -> {
+      let #(state, room) = enforce_max_open(state)
+      let opened = {
+        use Nil <- result.try(room)
+        open_table(state.document_store.data_directory, topic, create)
+      }
+      case opened {
+        Error(error) -> #(state, Error(error))
+        Ok(table) -> {
+          document_registry.insert(state.document_store.registry, topic, #(
+            table,
+            now_ms(),
+          ))
+          #(
+            OwnerState(..state, open: dict.insert(state.open, topic, table)),
+            Ok(table),
+          )
+        }
+      }
+    }
+  }
+}
+
 /// Make room for one more open table, closing the least recently used when the
 /// cap is already reached. Reuses the sweep's own close path, so there is one
 /// place a table stops being open.
-fn enforce_max_open(state: OwnerState) -> OwnerState {
+fn enforce_max_open(
+  state: OwnerState,
+) -> #(OwnerState, Result(Nil, shelf.ShelfError)) {
   case state.max_open {
-    0 -> state
+    0 -> #(state, Ok(Nil))
     max ->
       case dict.size(state.open) < max {
-        True -> state
+        True -> #(state, Ok(Nil))
         False ->
           case
             dict.keys(state.open)
@@ -324,8 +352,8 @@ fn enforce_max_open(state: OwnerState) -> OwnerState {
               }
             })
           {
-            [] -> state
-            [oldest, ..] -> close_all(state, [oldest])
+            [] -> #(state, Ok(Nil))
+            [oldest, ..] -> close_one(state, oldest)
           }
       }
   }
@@ -339,21 +367,50 @@ fn last_used(state: OwnerState, topic: String) -> Option(Int) {
   }
 }
 
-/// Close tables and forget them. The row is deleted *before* the close so a
-/// caller resolving concurrently gets a miss and reopens, rather than a handle
-/// that is about to become invalid — and if it resolved just before, shelf
-/// answers `TableClosed` and `with_table` retries.
+/// Failed closes retain live tables for a later sweep or cap eviction to retry.
 fn close_all(state: OwnerState, topics: List(String)) -> OwnerState {
   list.fold(topics, state, fn(state, topic) {
-    document_registry.delete(state.document_store.registry, topic)
-    case dict.get(state.open, topic) {
-      Error(Nil) -> state
-      Ok(table) -> {
-        let _ = set.close(table)
-        OwnerState(..state, open: dict.delete(state.open, topic))
-      }
-    }
+    let #(state, _) = close_one(state, topic)
+    state
   })
+}
+
+fn close_one(
+  state: OwnerState,
+  topic: String,
+) -> #(OwnerState, Result(Nil, shelf.ShelfError)) {
+  case dict.get(state.open, topic) {
+    Error(Nil) -> #(state, Ok(Nil))
+    Ok(table) -> {
+      let outcome = set.close(table)
+      case outcome {
+        Error(shelf.TableClosed) | Ok(Nil) -> Nil
+        Error(error) -> log_close_failure(topic, error)
+      }
+      let #(closed, outcome) = close_status(table, outcome)
+      let state = case closed {
+        True -> {
+          // Only this owner can publish a replacement.
+          document_registry.delete(state.document_store.registry, topic)
+          OwnerState(..state, open: dict.delete(state.open, topic))
+        }
+        False -> state
+      }
+      #(state, outcome)
+    }
+  }
+}
+
+/// Shelf may tear down ETS before returning a final DETS close error.
+@internal
+pub fn close_status(
+  table: Table,
+  outcome: Result(Nil, shelf.ShelfError),
+) -> #(Bool, Result(Nil, shelf.ShelfError)) {
+  case outcome {
+    Ok(Nil) | Error(shelf.TableClosed) -> #(True, Ok(Nil))
+    Error(_) -> #(set.size(table) == Error(shelf.TableClosed), outcome)
+  }
 }
 
 /// Resolve a document's table, opening it if this is its first touch, and mark
@@ -372,10 +429,7 @@ fn open(
 ) -> Result(Table, shelf.ShelfError) {
   case document_registry.lookup(document_store.registry, topic) {
     Ok(#(table, _last_used)) -> {
-      document_registry.insert(document_store.registry, topic, #(
-        table,
-        now_ms(),
-      ))
+      document_registry.touch(document_store.registry, topic, table, now_ms())
       Ok(table)
     }
     Error(Nil) ->
@@ -389,7 +443,7 @@ fn open(
   }
 }
 
-/// Run `operation` against a document's table, reopening once if the sweep
+/// Run a read against a document's table, reopening once if the sweep
 /// closed it in between.
 ///
 /// Losing that race is not an error: `WriteThrough` already put everything on
@@ -402,24 +456,29 @@ fn with_table(
   create: Bool,
   operation: fn(Table) -> Result(a, shelf.ShelfError),
 ) -> Result(a, shelf.ShelfError) {
-  case attempt(document_store, topic, create, operation) {
-    Ok(value) -> Ok(value)
-    Error(shelf.TableClosed) -> {
-      document_registry.delete(document_store.registry, topic)
-      attempt(document_store, topic, create, operation)
-    }
-    Error(error) -> Error(error)
-  }
+  read_attempt(document_store, topic, create, operation, True)
 }
 
-fn attempt(
+fn read_attempt(
   document_store: DocumentStore,
   topic: String,
   create: Bool,
   operation: fn(Table) -> Result(a, shelf.ShelfError),
+  retry: Bool,
 ) -> Result(a, shelf.ShelfError) {
   case open(document_store, topic, create) {
-    Ok(table) -> operation(table)
+    Ok(table) ->
+      case operation(table) {
+        Error(shelf.TableClosed) if retry -> {
+          case document_registry.lookup(document_store.registry, topic) {
+            Ok(entry) if entry.0 == table ->
+              document_registry.delete_if(document_store.registry, topic, entry)
+            Ok(_) | Error(Nil) -> Nil
+          }
+          read_attempt(document_store, topic, create, operation, False)
+        }
+        result -> result
+      }
     Error(error) -> Error(error)
   }
 }
@@ -459,7 +518,7 @@ fn open_table(
   // down. Hex encoding already makes the path unable to escape `data_dir`, so
   // reaching here means a disk-level problem worth logging.
   case set.open_config(config: config, key: entry_key(), value: decode.string) {
-    Ok(table) -> Ok(make_table_public(table))
+    Ok(table) -> Ok(table)
     Error(error) -> {
       log_open_failure(topic, directory <> "/" <> file)
       Error(error)
@@ -630,9 +689,15 @@ fn put(
   key: #(String, String),
   value: String,
 ) -> Result(Nil, Nil) {
-  with_table(document_store, topic, True, fn(table) {
-    set.insert(into: table, key: key, value: value)
-  })
+  // A dispatched mutation is never replayed, including after a timeout.
+  safe_call.call(process.named_subject(document_store.name), 10_000, Put(
+    topic,
+    key,
+    value,
+    _,
+  ))
+  |> result.replace_error(shelf.ErlangError("Document store call failed"))
+  |> result.flatten
   |> result.replace_error(Nil)
 }
 
@@ -683,5 +748,5 @@ fn file_exists(path: String) -> Result(Bool, Nil)
 @external(erlang, "floodgate_shelf_ffi", "log_open_failure")
 fn log_open_failure(topic: String, path: String) -> Nil
 
-@external(erlang, "floodgate_shelf_ffi", "make_table_public")
-fn make_table_public(table: Table) -> Table
+@external(erlang, "floodgate_shelf_ffi", "log_close_failure")
+fn log_close_failure(topic: String, error: shelf.ShelfError) -> Nil

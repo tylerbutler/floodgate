@@ -1,4 +1,6 @@
+import exception
 import floodgate
+import floodgate/document_registry
 import floodgate/document_state
 import floodgate/document_store
 import floodgate/git
@@ -11,15 +13,18 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
+import gleam/result
 import gleam/string
 import gleeunit/should
 import runtime_test_support as runtime
+import shared_store_test_support as shared
 import shelf
 import shelf/bag
 import shelf/set
@@ -498,10 +503,17 @@ pub fn document_store_evicts_orphans_before_negative_live_timestamps_test() -> N
 fn eviction_test_store(
   max_open: String,
 ) -> #(document_store.DocumentStore, process.Pid, runtime.EtsTable) {
+  eviction_test_store_at(unique_directory(), max_open)
+}
+
+fn eviction_test_store_at(
+  directory: String,
+  max_open: String,
+) -> #(document_store.DocumentStore, process.Pid, runtime.EtsTable) {
   let before = runtime.named_processes("floodgate_doc_store")
   setenv("FLOODGATE_DOC_IDLE_MS", "0")
   setenv("FLOODGATE_MAX_OPEN_DOCUMENTS", max_open)
-  let documents = document_store.started(unique_directory())
+  let documents = document_store.started(directory)
   setenv("FLOODGATE_DOC_IDLE_MS", "")
   setenv("FLOODGATE_MAX_OPEN_DOCUMENTS", "")
   let documents = documents |> should.be_ok
@@ -512,6 +524,237 @@ fn eviction_test_store(
   process.unlink(owner)
   #(documents, owner, registry)
 }
+
+pub fn document_store_serializes_queued_writes_with_eviction_and_restart_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, registry) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let first = store.topic("queued", "first")
+  let second = store.topic("queued", "second")
+  document_store.put_op(documents, first, 1, "before") |> should.equal(Ok(Nil))
+  let assert [#(_, #(original, _))] = registry_lookup(registry, first)
+  table_protected(original) |> should.be_true
+  let name = document_store_name(owner) |> should.be_ok
+  let subject = process.named_subject(name)
+  let opened = process.new_subject()
+  let written = process.new_subject()
+
+  // Queue eviction first, then a public write to the warm document. A direct
+  // write would acknowledge while the owner is suspended instead of queuing.
+  let writer_ready = process.new_subject()
+  let writer =
+    process.spawn_unlinked(fn() {
+      let release_writer = process.new_subject()
+      process.send(writer_ready, release_writer)
+      process.receive(release_writer, 5000) |> should.be_ok
+      process.send(written, document_store.put_op(documents, first, 2, "after"))
+    })
+  use <- exception.defer(fn() { process.kill(writer) })
+  let release_writer = process.receive(writer_ready, 5000) |> should.be_ok
+  with_suspended_document_owner(owner, fn() {
+    process.send(subject, document_store.Open(second, True, opened))
+    process.send(release_writer, Nil)
+    runtime.await(fn() { pending_put(owner) }, 100)
+    process.receive(written, 0) |> should.equal(Error(Nil))
+  })
+  process.receive(opened, 5000) |> should.be_ok |> should.be_ok
+  process.receive(written, 5000) |> should.be_ok |> should.equal(Ok(Nil))
+  set.to_list(original) |> should.equal(Error(shelf.TableClosed))
+  document_store.put_op(documents, second, 1, "evict-again")
+  |> should.equal(Ok(Nil))
+  sorted_document_ops(documents, first)
+  |> should.equal(Ok([#(1, "before"), #(2, "after")]))
+
+  stop_document_owner(owner, directory)
+  let #(restarted, next_owner, _) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(next_owner, directory) })
+  sorted_document_ops(restarted, first)
+  |> should.equal(Ok([#(1, "before"), #(2, "after")]))
+}
+
+pub fn document_store_stale_registry_observations_cannot_replace_live_handles_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, table) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let topic = store.topic("stale", "$1")
+  let other = store.topic("stale", "other")
+  document_store.put_op(documents, topic, 1, "saved") |> should.equal(Ok(Nil))
+  let assert [#(_, stale)] = registry_lookup(table, topic)
+  document_store.put_marker(documents, other) |> should.equal(Ok(Nil))
+  document_store.get_ops(documents, topic) |> should.be_ok
+  let assert [#(_, replacement)] = registry_lookup(table, topic)
+  { stale.0 == replacement.0 } |> should.be_false
+  let name = document_store_name(owner) |> should.be_ok
+  let registry = document_registry.from_name(name)
+  document_registry.touch(registry, topic, stale.0, -1)
+  document_registry.delete_if(registry, topic, stale)
+  document_registry.lookup(registry, topic) |> should.equal(Ok(replacement))
+
+  registry_delete(table, topic) |> should.be_true
+  document_registry.touch(registry, topic, stale.0, -1)
+  document_registry.lookup(registry, topic) |> should.equal(Error(Nil))
+  document_store.get_ops(documents, topic) |> should.equal(Ok([#(1, "saved")]))
+  let assert [#(_, #(republished, _))] = registry_lookup(table, topic)
+  republished |> should.equal(replacement.0)
+  // One registry and one mirror, not a second mirror over the same file.
+  runtime.owned_tables([owner]) |> list.length |> should.equal(2)
+  document_registry.touch(registry, topic, republished, -1)
+  document_registry.lookup(registry, topic)
+  |> should.equal(Ok(#(republished, -1)))
+
+  stop_document_owner(owner, directory)
+  document_registry.insert(registry, topic, replacement) |> should.equal(Nil)
+  document_registry.touch(registry, topic, republished, 0) |> should.equal(Nil)
+  document_registry.delete_if(registry, topic, replacement) |> should.equal(Nil)
+  document_registry.lookup(registry, topic) |> should.equal(Error(Nil))
+  document_store.put_marker(documents, topic) |> should.equal(Error(Nil))
+}
+
+pub fn document_store_retains_failed_closes_for_retry_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, registry) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let topic = store.topic("close", "retry")
+  let other = store.topic("close", "other")
+  document_store.put_op(documents, topic, 1, "acknowledged")
+  |> should.equal(Ok(Nil))
+  let assert [#(_, #(table, _))] = registry_lookup(registry, topic)
+  let path =
+    directory
+    <> "/documents/t"
+    <> { bit_array.from_string("close") |> bit_array.base16_encode }
+    <> "/d"
+    <> { bit_array.from_string("retry") |> bit_array.base16_encode }
+    <> ".dets"
+  with_blocked_snapshot(path, fn() {
+    document_store.put_marker(documents, other) |> should.equal(Error(Nil))
+    document_store.open_count(documents) |> should.equal(1)
+    let assert [#(_, #(retained, _))] = registry_lookup(registry, topic)
+    retained |> should.equal(table)
+    document_store.put_op(documents, topic, 2, "still-writable")
+    |> should.equal(Ok(Nil))
+    let subject =
+      document_store_name(owner) |> should.be_ok |> process.named_subject
+    process.send(subject, document_store.Sweep)
+    let reply = process.new_subject()
+    process.send(subject, document_store.Open(topic, False, reply))
+    process.receive(reply, 5000) |> should.be_ok |> should.equal(Ok(table))
+  })
+  // A later cap eviction retries the very same handle once persistence works.
+  document_store.put_marker(documents, other) |> should.equal(Ok(Nil))
+  set.to_list(table) |> should.equal(Error(shelf.TableClosed))
+  document_store.open_count(documents) |> should.equal(1)
+  sorted_document_ops(documents, topic)
+  |> should.equal(Ok([#(1, "acknowledged"), #(2, "still-writable")]))
+}
+
+fn sorted_document_ops(
+  documents: document_store.DocumentStore,
+  topic: String,
+) -> Result(List(#(Int, String)), Nil) {
+  document_store.get_ops(documents, topic)
+  |> result.map(fn(ops) { list.sort(ops, fn(a, b) { int.compare(a.0, b.0) }) })
+}
+
+pub fn document_store_timed_out_dispatch_is_not_replayed_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, _) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let subject =
+    document_store_name(owner) |> should.be_ok |> process.named_subject
+  let topic = store.topic("timeout", "doc")
+  let finished = process.new_subject()
+  let ready = process.new_subject()
+  let worker =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      process.send(ready, release)
+      process.receive(release, 5000) |> should.be_ok
+      process.send(finished, document_store.put_op(documents, topic, 1, "once"))
+    })
+  use <- exception.defer(fn() { process.kill(worker) })
+  let release = process.receive(ready, 5000) |> should.be_ok
+  with_suspended_document_owner(owner, fn() {
+    process.send(release, Nil)
+    runtime.await(fn() { pending_put(owner) }, 100)
+    process.receive(finished, 15_000)
+    |> should.be_ok
+    |> should.equal(Error(Nil))
+    pending_put_count(owner) |> should.equal(1)
+  })
+  let barrier = process.new_subject()
+  process.send(subject, document_store.Open(topic, False, barrier))
+  process.receive(barrier, 5000) |> should.be_ok |> should.be_ok
+  document_store.get_ops(documents, topic) |> should.equal(Ok([#(1, "once")]))
+}
+
+pub fn document_store_distinguishes_live_and_torn_down_close_failures_test() -> Nil {
+  let directory = unique_directory()
+  ensure_directory(directory) |> should.equal(Ok(Nil))
+  let table =
+    open_table(
+      directory,
+      "floodgate_close_status",
+      "close.dets",
+      string_pair_key(),
+    )
+  let failure = Error(shelf.FileError("close failed"))
+  document_store.close_status(table, failure)
+  |> should.equal(#(False, failure))
+  set.close(table) |> should.equal(Ok(Nil))
+  // Model Shelf's finalization: the error is returned after ETS is deleted.
+  document_store.close_status(table, failure)
+  |> should.equal(#(True, failure))
+}
+
+fn with_suspended_document_owner(owner: process.Pid, run: fn() -> a) -> a {
+  runtime.suspend(owner) |> should.be_true
+  use <- exception.defer(fn() { runtime.resume(owner) |> should.be_true })
+  run()
+}
+
+fn with_blocked_snapshot(path: String, run: fn() -> a) -> a {
+  block_snapshot(path)
+  use <- exception.defer(fn() { unblock_snapshot(path) })
+  run()
+}
+
+fn stop_document_owner(owner: process.Pid, directory: String) -> Nil {
+  let files = document_file_processes(directory)
+  let monitor = process.monitor(owner)
+  process.kill(owner)
+  await_document_process_exit(monitor)
+  list.each(files, fn(file) {
+    process.monitor(file) |> await_document_process_exit
+  })
+  runtime.await(fn() { shared.files_closed(directory) }, 500)
+}
+
+fn await_document_process_exit(monitor: process.Monitor) -> Nil {
+  use <- exception.defer(fn() { process.demonitor_process(monitor) })
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(_) { Nil })
+  |> process.selector_receive(5000)
+  |> should.be_ok
+}
+
+@external(erlang, "document_store_test_support_ffi", "protected")
+fn table_protected(table: document_store.Table) -> Bool
+
+@external(erlang, "document_store_test_support_ffi", "pending_put")
+fn pending_put(owner: process.Pid) -> Bool
+
+@external(erlang, "document_store_test_support_ffi", "pending_put_count")
+fn pending_put_count(owner: process.Pid) -> Int
+
+@external(erlang, "document_store_test_support_ffi", "block_snapshot")
+fn block_snapshot(path: String) -> Nil
+
+@external(erlang, "document_store_test_support_ffi", "unblock_snapshot")
+fn unblock_snapshot(path: String) -> Nil
+
+@external(erlang, "shared_store_test_support_ffi", "file_processes")
+fn document_file_processes(directory: String) -> List(process.Pid)
 
 @external(erlang, "ets", "lookup")
 fn registry_lookup(
