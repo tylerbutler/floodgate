@@ -58,6 +58,35 @@ pub fn invalid_utf8_name_uses_default_test() {
   getenv_bytes(<<237, 160, 128>>, "surrogate") |> should.equal("surrogate")
 }
 
+pub fn inherited_native_unicode_is_retained_test() {
+  // Native valid Unicode must not be rejected as if decoded codepoints were
+  // still UTF-8 bytes. In particular, U+00FF is not a malformed FF input byte.
+  runtime.native_environment_value(bit_array.from_string("ÿ 東京 🌊"))
+  |> should.equal(Ok(bit_array.from_string("ÿ 東京 🌊")))
+}
+
+pub fn inherited_native_ff_preserves_otp_decoded_fallback_test() {
+  // Unlike setenv, the Latin-1 child launcher passes an actual native FF byte
+  // to the UTF-8 probe VM. OTP exposes [255], indistinguishable from decoded ÿ.
+  runtime.native_environment_value(<<255>>)
+  |> should.equal(Ok(bit_array.from_string("ÿ")))
+}
+
+pub fn inherited_native_truncated_utf8_preserves_otp_decoded_fallback_test() {
+  // OTP falls back for the entire value, not just the malformed suffix.
+  // C3 BF (valid ÿ) followed by truncated E2 82 becomes [195,191,226,130].
+  runtime.native_environment_value(<<195, 191, 226, 130>>)
+  |> should.equal(Ok(<<195, 131, 194, 191, 195, 162, 194, 130>>))
+  runtime.native_environment_value(<<226, 130>>)
+  |> should.equal(Ok(<<195, 162, 194, 130>>))
+}
+
+// Called from the isolated UTF-8 child VM. Keep the getter call in Gleam so
+// the regression checks its declared String boundary, not only Erlang values.
+pub fn native_environment_probe() -> String {
+  getenv("FLOODGATE_NATIVE_ENV_TEST", "native-probe-default")
+}
+
 pub fn invalid_setter_input_does_not_change_environment_test() {
   let name = runtime.unique_environment_name()
   let name_bytes = bit_array.from_string(name)

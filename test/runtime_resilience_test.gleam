@@ -240,6 +240,148 @@ fn block_read(reads: BlockedRead) -> Nil {
   process.receive(release, 1000) |> should.equal(Ok(Nil))
 }
 
+pub fn queued_duplicate_creates_finish_before_empty_actor_retires_test() -> Nil {
+  use <- runtime.with_environment("FLOODGATE_DOC_IDLE_MS", Some("0"))
+  let backend = memory_store.new() |> should.be_ok
+  let topic = store.topic("queued-retirement", "existing")
+  backend.put_document(topic) |> should.equal(Ok(Nil))
+  let reads = process.new_subject()
+  let controlled =
+    store.Backend(..backend, has_document: fn(topic) {
+      block_read(reads)
+      backend.has_document(topic)
+    })
+  let document_session = session.start_with_backend(controlled) |> should.be_ok
+  let finished = process.new_subject()
+  let create = fn() {
+    process.send(
+      finished,
+      session.create_initialized(document_session, topic, fn() {
+        panic as "An existing document must not be rebuilt"
+      }),
+    )
+  }
+  let _first = process.spawn_unlinked(create)
+  let #(owner, release) = process.receive(reads, 1000) |> should.be_ok
+  let _second = process.spawn_unlinked(create)
+  runtime.await(fn() { runtime.message_count_for(owner) == Ok(1) }, 100)
+  process.send(release, Nil)
+  let #(same_owner, release) = process.receive(reads, 1000) |> should.be_ok
+  same_owner |> should.equal(owner)
+  let _third = process.spawn_unlinked(create)
+  runtime.await(fn() { runtime.message_count_for(owner) == Ok(2) }, 100)
+  process.send(release, Nil)
+  let #(same_owner, release) = process.receive(reads, 1000) |> should.be_ok
+  same_owner |> should.equal(owner)
+  process.send(release, Nil)
+  process.receive(finished, 1000) |> should.equal(Ok(Ok(session.AlreadyExists)))
+  process.receive(finished, 1000) |> should.equal(Ok(Ok(session.AlreadyExists)))
+  process.receive(finished, 1000) |> should.equal(Ok(Ok(session.AlreadyExists)))
+  runtime.await(fn() { session.cached_documents(document_session) == 0 }, 100)
+}
+
+pub fn queued_valid_create_runs_once_after_invalid_create_test() -> Nil {
+  list.each([#("0", 0), #("100", 1)], fn(configuration) {
+    use <- runtime.with_environment(
+      "FLOODGATE_DOC_IDLE_MS",
+      Some(configuration.0),
+    )
+    queued_valid_create(configuration.1)
+  })
+}
+
+fn queued_valid_create(queued_sweeps: Int) -> Nil {
+  let document_session = session.start() |> should.be_ok
+  let topic = store.topic("queued-retirement", "new")
+  let entered = process.new_subject()
+  let first_finished = process.new_subject()
+  let _first =
+    process.spawn_unlinked(fn() {
+      process.send(
+        first_finished,
+        session.create_initialized(document_session, topic, fn() {
+          block_read(entered)
+          Error(initial_summary.InvalidSummary)
+        }),
+      )
+    })
+  let #(owner, release) = process.receive(entered, 1000) |> should.be_ok
+  runtime.await(
+    fn() { runtime.message_count_for(owner) == Ok(queued_sweeps) },
+    100,
+  )
+  let second_finished = process.new_subject()
+  let builds = process.new_subject()
+  let _second =
+    process.spawn_unlinked(fn() {
+      process.send(
+        second_finished,
+        session.create_initialized(document_session, topic, fn() {
+          process.send(builds, Nil)
+          Ok(None)
+        }),
+      )
+    })
+  runtime.await(
+    fn() { runtime.message_count_for(owner) == Ok(queued_sweeps + 1) },
+    100,
+  )
+  process.send(release, Nil)
+  process.receive(first_finished, 1000)
+  |> should.equal(Ok(Ok(session.InvalidInitialSummary)))
+  process.receive(second_finished, 1000)
+  |> should.equal(Ok(Ok(session.Created)))
+  process.receive(builds, 1000) |> should.equal(Ok(Nil))
+  process.receive(builds, 0) |> should.equal(Error(Nil))
+  session.document_owner(document_session, topic) |> should.equal(Ok(owner))
+  session.exists(document_session, topic) |> should.equal(Ok(True))
+}
+
+pub fn queued_head_writes_finish_before_empty_actor_retires_test() -> Nil {
+  use <- runtime.with_environment("FLOODGATE_DOC_IDLE_MS", Some("0"))
+  let backend = memory_store.new() |> should.be_ok
+  let reads = process.new_subject()
+  let controlled =
+    store.Backend(..backend, has_document: fn(topic) {
+      block_read(reads)
+      backend.has_document(topic)
+    })
+  let document_session = session.start_with_backend(controlled) |> should.be_ok
+  let finished = process.new_subject()
+  let write = fn(sha) {
+    process.send(
+      finished,
+      session.write_ref(
+        document_session,
+        "queued-head",
+        "other",
+        "heads/missing",
+        sha,
+        False,
+      ),
+    )
+  }
+  let _first = process.spawn_unlinked(fn() { write("first") })
+  let #(owner, release) = process.receive(reads, 1000) |> should.be_ok
+  let _second = process.spawn_unlinked(fn() { write("second") })
+  runtime.await(fn() { runtime.message_count_for(owner) == Ok(1) }, 100)
+  process.send(release, Nil)
+  let #(same_owner, release) = process.receive(reads, 1000) |> should.be_ok
+  same_owner |> should.equal(owner)
+  let _third = process.spawn_unlinked(fn() { write("third") })
+  runtime.await(fn() { runtime.message_count_for(owner) == Ok(2) }, 100)
+  process.send(release, Nil)
+  let #(same_owner, release) = process.receive(reads, 1000) |> should.be_ok
+  same_owner |> should.equal(owner)
+  process.send(release, Nil)
+  process.receive(finished, 1000) |> should.equal(Ok(session.RefWritten))
+  process.receive(finished, 1000) |> should.equal(Ok(session.RefWritten))
+  process.receive(finished, 1000) |> should.equal(Ok(session.RefWritten))
+  backend.get_ref("queued-head", "refs/heads/missing")
+  |> should.equal(Ok("third"))
+  runtime.await(fn() { session.cached_documents(document_session) == 0 }, 100)
+}
+
 fn assert_normal_empty_exit(
   reads: BlockedRead,
   document_session: session.Session,

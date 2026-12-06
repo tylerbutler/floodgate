@@ -12,8 +12,14 @@ now_seconds() -> erlang:system_time(second).
 %% Monotonic, for measuring elapsed time. Not comparable with now_seconds/0.
 now_ms() -> erlang:monotonic_time(millisecond).
 
-%% Names and results cross the Gleam boundary as UTF-8 binaries. Invalid
-%% encoding, absent values, and empty values return Default unchanged.
+%% Decoded-value contract: names and results are UTF-8 binaries at the Gleam
+%% boundary. Malformed name UTF-8, absent/empty values, or decoded values that
+%% cannot be encoded as Unicode return Default unchanged. OS badarg propagates.
+%% OTP 28 os:getenv/1 decodes native text first; malformed native UTF-8 falls
+%% back to a byte-list with no marker (erl_osenv.c -> erl_unicode.c). Preserve
+%% that list as decoded text: raw FF becomes U+00FF, not Default. os:env/0 and
+%% Envoy 1.2.0 expose the same decoding, not raw bytes. Do not reinterpret the
+%% list as UTF-8 bytes: that would reject valid Unicode such as U+00FF.
 getenv(Name, Default) ->
   case unicode:characters_to_list(Name, utf8) of
     Chars when is_list(Chars) ->

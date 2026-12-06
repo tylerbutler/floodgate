@@ -26,6 +26,10 @@ pub fn message_count() -> Int {
   messages() |> list.length
 }
 
+/// Snapshot of a local process mailbox length. A vanished process is absent.
+@external(erlang, "runtime_test_support_ffi", "message_count_for")
+pub fn message_count_for(pid: process.Pid) -> Result(Int, Nil)
+
 pub fn named_processes(prefix: String) -> List(process.Pid) {
   processes()
   |> list.filter(fn(pid) {
@@ -112,8 +116,9 @@ pub fn suspend(pid: process.Pid) -> Bool
 pub fn resume(pid: process.Pid) -> Bool
 
 /// Run a synchronous callback with one environment key set or unset.
-/// Restore the exact original OS value, including absent versus empty, on
-/// return or exception. Do not access this key concurrently or kill the caller.
+/// Restore the original decoded OS text, including absent versus empty, on
+/// return or exception. OTP fallback cannot preserve malformed native bytes.
+/// Do not access this key concurrently or kill the caller.
 /// Use unique keys except when a configuration test requires a fixed name.
 @external(erlang, "runtime_test_support_ffi", "with_environment")
 pub fn with_environment(
@@ -136,3 +141,9 @@ pub fn unique_environment_name() -> String
 /// Only error:badarg becomes Error(Nil); other process failures propagate.
 @external(erlang, "runtime_test_support_ffi", "try_setenv")
 pub fn try_setenv(name: BitArray, value: BitArray) -> Result(Nil, Nil)
+
+/// Unix-only inherited native-byte probe in isolated child VMs. No host
+/// environment writes. Success is the getter's UTF-8 output; failures retain
+/// child output as bytes, or return a fixed diagnostic. Other defects propagate.
+@external(erlang, "runtime_test_support_ffi", "native_environment_value")
+pub fn native_environment_value(value: BitArray) -> Result(BitArray, BitArray)

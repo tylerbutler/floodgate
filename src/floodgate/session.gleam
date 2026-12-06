@@ -205,6 +205,7 @@ pub type Message {
   /// Self-scheduled: stop if nobody is connected and nothing has touched this
   /// document within the idle window. See `idle`.
   Sweep
+  RetireEmpty(generation: Int)
 }
 
 /// Messages to the registry owner. Only ever sent on the cold path — an
@@ -315,6 +316,7 @@ type DocumentState {
     self: Subject(Message),
     document: Option(Document),
     membership_reconciled: Bool,
+    retirement_generation: Int,
   )
 }
 
@@ -1100,6 +1102,7 @@ fn start_document(
       self:,
       document: None,
       membership_reconciled: False,
+      retirement_generation: 0,
     ))
     |> actor.returning(self)
     |> Ok
@@ -1189,11 +1192,16 @@ fn cache(
   actor.continue(DocumentState(..state, document: Some(document)))
 }
 
-fn continue_or_stop(
+fn continue_or_retire(
   state: DocumentState,
 ) -> actor.Next(DocumentState, Message) {
   case state.document {
-    None -> actor.stop()
+    None -> {
+      // Finish requests already queued before retiring; never replay mutations.
+      let generation = state.retirement_generation + 1
+      process.send(state.self, RetireEmpty(generation))
+      actor.continue(DocumentState(..state, retirement_generation: generation))
+    }
     Some(_) -> actor.continue(state)
   }
 }
@@ -1208,7 +1216,7 @@ fn read_or_reply(
     Ok(value) -> next(value)
     Error(Nil) -> {
       process.send(reply, Error(Nil))
-      continue_or_stop(state)
+      continue_or_retire(state)
     }
   }
 }
@@ -1277,19 +1285,19 @@ fn handle(
       case recover_document(storage, topic, state) {
         Error(error) -> {
           process.send(reply, Error(error))
-          continue_or_stop(state)
+          continue_or_retire(state)
         }
         Ok(document) -> {
           case already_exists(storage, topic, state) {
             Error(Nil) -> {
               process.send(reply, Error(git.StorageUnavailable))
-              continue_or_stop(state)
+              continue_or_retire(state)
             }
             Ok(exists) -> {
               process.send(reply, Ok(summary_option(document.summary)))
               case exists {
                 True -> cache(state, document)
-                False -> continue_or_stop(state)
+                False -> continue_or_retire(state)
               }
             }
           }
@@ -1307,7 +1315,7 @@ fn handle(
           }
       }
       process.send(reply, outcome)
-      continue_or_stop(state)
+      continue_or_retire(state)
     }
     Create(topic, reply) -> {
       use existing <- read_or_reply(
@@ -1333,17 +1341,17 @@ fn handle(
       case existing {
         True -> {
           process.send(reply, Ok(AlreadyExists))
-          continue_or_stop(state)
+          continue_or_retire(state)
         }
         False ->
           case build() {
             Error(initial_summary.StorageUnavailable) -> {
               process.send(reply, Error(Nil))
-              continue_or_stop(state)
+              continue_or_retire(state)
             }
             Error(initial_summary.InvalidSummary) -> {
               process.send(reply, Ok(InvalidInitialSummary))
-              continue_or_stop(state)
+              continue_or_retire(state)
             }
             Ok(summary) -> {
               persist_document(storage, topic)
@@ -1573,7 +1581,7 @@ fn handle(
     }
     Leave(_, client_id) -> {
       case state.document {
-        None -> continue_or_stop(state)
+        None -> continue_or_retire(state)
         Some(document) ->
           cache(
             state,
@@ -1591,7 +1599,7 @@ fn handle(
     }
     LeavePresence(_, client_id) -> {
       case state.document {
-        None -> continue_or_stop(state)
+        None -> continue_or_retire(state)
         Some(document) ->
           cache(
             state,
@@ -1957,7 +1965,7 @@ fn handle(
     }
     UpdateClientReferenceSequenceNumber(_, client_id, reference_sequence_number) -> {
       case state.document {
-        None -> continue_or_stop(state)
+        None -> continue_or_retire(state)
         Some(document) ->
           case
             sequencing.update_client_rsn(
@@ -1979,19 +1987,31 @@ fn handle(
           }
       }
     }
-    Sweep ->
-      case idle(state, idle_ms) {
-        // Deregister *before* stopping, so the common path never leaves a row
-        // pointing at a dead process. The owner's monitor is only the backstop
-        // for the path this cannot cover — a crash.
-        True -> {
+    RetireEmpty(generation) ->
+      case state.document, generation == state.retirement_generation {
+        None, True -> {
           document_registry.delete(registry, topic)
           actor.stop()
         }
-        False -> {
-          schedule_sweep(state.self, idle_ms)
-          actor.continue(state)
-        }
+        _, _ -> actor.continue(state)
+      }
+    Sweep ->
+      case state.document {
+        None -> continue_or_retire(state)
+        Some(_) ->
+          case idle(state, idle_ms) {
+            // Deregister *before* stopping, so the common path never leaves a row
+            // pointing at a dead process. The owner's monitor is only the backstop
+            // for the path this cannot cover — a crash.
+            True -> {
+              document_registry.delete(registry, topic)
+              actor.stop()
+            }
+            False -> {
+              schedule_sweep(state.self, idle_ms)
+              actor.continue(state)
+            }
+          }
       }
   }
 }
