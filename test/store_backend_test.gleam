@@ -689,9 +689,11 @@ pub fn document_store_timed_out_dispatch_is_not_replayed_test() -> Nil {
 }
 
 pub fn document_store_distinguishes_live_and_torn_down_close_failures_test() -> Nil {
+  let directory = unique_directory()
+  ensure_directory(directory) |> should.equal(Ok(Nil))
   let table =
     open_table(
-      unique_directory(),
+      directory,
       "floodgate_close_status",
       "close.dets",
       string_pair_key(),
