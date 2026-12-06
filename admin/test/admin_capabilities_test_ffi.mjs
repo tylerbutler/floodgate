@@ -349,6 +349,25 @@ export async function navigation_race_checks() {
 }
 
 export async function authentication_race_checks() {
+  for (const submit of [
+    new app.LoginMessage(new login.Submit()),
+    new app.RegisterMessage(new register.Submit()),
+  ]) {
+    await with_environment(async ({ storage, respond }) => {
+      const running = running_app();
+      running.send(new app.AuthenticationConfigResponse(new Ok(new api.AuthenticationConfig(true))));
+      running.send(new app.OnRouteChange(new router.TenantDetail("old-session")));
+      running.send(submit);
+      const pending_login = running.model;
+      await respond(2, 401, {});
+      assert.deepEqual(running.model, pending_login);
+      assert.equal(storage.get("floodgate_admin:session_token"), "test-token");
+      await respond(3, 200, { user: user_json, token: "new-token" });
+      assert.equal(running.model.user[0].id, "operator");
+      assert.equal(storage.get("floodgate_admin:session_token"), "new-token");
+      assert.ok(running.model.route instanceof router.Dashboard);
+    });
+  }
   await with_environment(async ({ respond }) => {
     const running = running_app();
     running.send(new app.OnRouteChange(new router.TenantDetail("expired")));
