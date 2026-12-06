@@ -1,6 +1,6 @@
 -module(floodgate_ffi).
 -export([now_seconds/0, now_ms/0, getenv/2, setenv/2, secure_compare/2,
-         json_encode/1, raw_json/1, identity/1, log_summary_recovery/2,
+         raw_json/1, identity/1, log_summary_recovery/2,
          send_to_subject_owner/3]).
 
 log_summary_recovery(Topic, Reason) ->
@@ -71,9 +71,6 @@ secure_compare(Left, Right) when byte_size(Left) =:= byte_size(Right) ->
   crypto:hash_equals(Left, Right);
 secure_compare(_, _) ->
   false.
-
-json_encode(Value) ->
-  iolist_to_binary(json:encode(Value)).
 
 raw_json(Value) ->
   Value.

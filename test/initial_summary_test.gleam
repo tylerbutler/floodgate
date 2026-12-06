@@ -2,11 +2,21 @@ import floodgate/git
 import floodgate/initial_summary
 import floodgate/memory_store
 import floodgate/store
+import gleam/dynamic
+import gleam/dynamic/decode
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit/should
+import silt/object
+
+@external(erlang, "initial_summary_test_ffi", "malformed_values")
+fn malformed_values() -> List(dynamic.Dynamic)
+
+@external(erlang, "initial_summary_test_ffi", "legacy_json_encoding")
+fn legacy_json_encoding(body: String) -> String
 
 pub fn persists_whole_summary_as_historian_graph_test() -> Nil {
   let storage = {
@@ -197,6 +207,148 @@ pub fn accepts_non_string_fluid_blob_content_test() -> Nil {
   let assert Ok(Some(_)) =
     initial_summary.persist(storage, "json-content", body, 0)
   Nil
+}
+
+pub fn preserves_nested_json_content_and_blob_hashes_test() -> Nil {
+  let content =
+    "{\"empty\":{},\"items\":[null,true,false,7,1.25,\"text\\n\",[],{\"nested\":null}]}"
+  assert_persisted_json_content(content, content)
+  assert_persisted_json_content("null", "null")
+}
+
+pub fn preserves_json_bytes_at_map_size_boundary_test() -> Nil {
+  list.each([31, 32, 33, 64], fn(size) {
+    let fields =
+      int.range(1, size + 1, [], fn(fields, number) {
+        [#(int.to_string(number), json.int(number)), ..fields]
+      })
+      |> list.reverse
+    let nested = json.object(fields)
+    let content =
+      json.object([#("nested", nested), ..fields])
+      |> json.to_string
+    assert_persisted_json_content(content, legacy_json_encoding(content))
+  })
+}
+
+fn assert_persisted_json_content(content: String, expected: String) -> Nil {
+  list.each(
+    [
+      #(
+        "{\"summary\":{\"type\":1,\"tree\":{\".app\":{\"type\":1,\"tree\":{\"structured\":{\"type\":2,\"content\":"
+          <> content
+          <> "}}}}}}",
+        ["structured"],
+      ),
+      #(
+        "{\"summary\":{\"type\":\"tree\",\"entries\":[]},\"values\":"
+          <> content
+          <> ",\"sequenceNumber\":7}",
+        [".protocol", "quorumValues"],
+      ),
+    ],
+    fn(example) {
+      let storage = memory_store.new() |> should.be_ok
+      let topic = "nested-json"
+      let assert Ok(Some(#(commit_sha, _))) =
+        initial_summary.persist(storage, topic, example.0, 0)
+      let #(sha, blob) = stored_blob(storage, topic, commit_sha, example.1)
+      object.decode_blob(blob) |> should.equal(Ok(#(expected, "utf-8")))
+      object.object_id(
+        "blobs",
+        json.object([
+          #("content", json.string(expected)),
+          #("encoding", json.string("utf-8")),
+        ])
+          |> json.to_string,
+      )
+      |> should.equal(Ok(sha))
+    },
+  )
+}
+
+pub fn validates_dynamic_json_nulls_and_mixed_values_test() -> Nil {
+  dynamic.properties([
+    #(
+      dynamic.string("values"),
+      dynamic.list([
+        dynamic.nil(),
+        dynamic.bool(True),
+        dynamic.int(7),
+        dynamic.float(1.25),
+        dynamic.properties([#(dynamic.string("nested"), dynamic.nil())]),
+      ]),
+    ),
+  ])
+  |> decode.run(initial_summary.json_value_decoder())
+  |> should.be_ok
+  |> json.to_string
+  |> should.equal("{\"values\":[null,true,7,1.25,{\"nested\":null}]}")
+}
+
+pub fn rejects_unsupported_dynamic_json_test() -> Nil {
+  list.each(
+    [
+      dynamic.array([dynamic.int(1)]),
+      dynamic.bit_array(<<255>>),
+      dynamic.properties([#(dynamic.int(1), dynamic.string("value"))]),
+    ]
+      |> list.append(malformed_values()),
+    fn(value) {
+      decode.run(value, initial_summary.json_value_decoder())
+      |> should.be_error
+      decode.run(
+        dynamic.properties([#(dynamic.string("nested"), value)]),
+        initial_summary.json_value_decoder(),
+      )
+      |> should.be_error
+    },
+  )
+}
+
+pub fn rejects_malformed_json_before_storing_objects_test() -> Nil {
+  let storage = memory_store.new() |> should.be_ok
+  let must_not_write =
+    store.Backend(..storage, put_object: fn(_, _, _) {
+      panic as "Invalid input must be rejected before writing"
+    })
+  list.each(
+    [
+      "{\"summary\":{\"type\":1,\"tree\":{\"blob\":{\"type\":2,\"content\":undefined}}}}",
+      "{\"summary\":{\"type\":\"tree\",\"entries\":[]},\"values\":[NaN]}",
+      "{\"summary\":{\"type\":\"tree\",\"entries\":[]},\"values\":[1,]}",
+      "{\"summary\":{\"type\":\"tree\",\"entries\":[]},\"values\":",
+    ],
+    fn(body) {
+      initial_summary.persist(must_not_write, "malformed-json", body, 0)
+      |> should.equal(Error(initial_summary.InvalidSummary))
+    },
+  )
+}
+
+fn stored_blob(
+  storage: store.Backend,
+  topic: String,
+  commit_sha: String,
+  path: List(String),
+) -> #(String, String) {
+  let commit =
+    git.fetch_commit(storage, topic, commit_sha)
+    |> should.be_ok
+    |> object.decode_commit
+    |> should.be_ok
+  let sha =
+    list.fold(path, commit.tree, fn(tree_sha, name) {
+      let entries =
+        git.fetch(storage, topic, tree_sha)
+        |> should.be_ok
+        |> object.decode_tree
+        |> should.be_ok
+      let entry =
+        list.find(entries, fn(entry) { entry.path == name }) |> should.be_ok
+      entry.sha
+    })
+  #(sha, git.fetch(storage, topic, sha) |> should.be_ok)
 }
 
 pub fn accepts_document_create_without_summary_test() -> Nil {

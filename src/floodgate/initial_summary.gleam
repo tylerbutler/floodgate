@@ -4,7 +4,7 @@
 import floodgate/git
 import floodgate/store
 import gleam/dict
-import gleam/dynamic.{type Dynamic}
+import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json
@@ -36,12 +36,9 @@ type CreatePayload {
   CreatePayload(
     summary: Option(SummaryValue),
     sequence_number: Int,
-    values: Dynamic,
+    values: json.Json,
   )
 }
-
-@external(erlang, "floodgate_ffi", "json_encode")
-fn json_encode(value: Dynamic) -> String
 
 /// Store the Historian objects for a create payload's initial summary and return
 /// the commit sha with its sequence number, or `None` when the payload carries no
@@ -180,7 +177,7 @@ fn persist_protocol(
   storage: store.Backend,
   topic: String,
   sequence_number: Int,
-  values: Dynamic,
+  values: json.Json,
 ) -> Result(String, PersistError) {
   let attributes =
     json.object([
@@ -196,7 +193,7 @@ fn persist_protocol(
   use quorum_values_sha <- result.try(persist_value(
     storage,
     topic,
-    SummaryBlob(json_encode(values), "utf-8"),
+    SummaryBlob(json.to_string(values), "utf-8"),
   ))
   use quorum_members_sha <- result.try(persist_value(
     storage,
@@ -316,8 +313,8 @@ fn create_payload_decoder() -> decode.Decoder(CreatePayload) {
   use sequence_number <- decode.optional_field("sequenceNumber", 0, decode.int)
   use values <- decode.optional_field(
     "values",
-    dynamic.list([]),
-    decode.dynamic,
+    json.preprocessed_array([]),
+    json_value_decoder(),
   )
   decode.success(CreatePayload(summary, sequence_number, values))
 }
@@ -401,7 +398,49 @@ fn fluid_tree_entries(
 /// callers put plain JSON there too. Levee re-encodes anything non-binary with
 /// `Jason.encode!/1`; do the same rather than rejecting the summary.
 fn blob_content_decoder() -> decode.Decoder(String) {
-  decode.one_of(decode.string, [decode.map(decode.dynamic, json_encode)])
+  decode.one_of(decode.string, [
+    decode.map(json_value_decoder(), json.to_string),
+  ])
+}
+
+/// Validate JSON values before encoding; unsupported runtime terms are errors.
+@internal
+pub fn json_value_decoder() -> decode.Decoder(json.Json) {
+  use <- decode.recursive
+  use value <- decode.then(
+    decode.optional(
+      decode.one_of(decode.map(decode.string, json.string), [
+        decode.map(decode.bool, json.bool),
+        decode.map(decode.int, json.int),
+        decode.map(decode.float, json.float),
+        json_array_decoder(),
+        decode.map(decode.dict(decode.string, json_value_decoder()), fn(fields) {
+          // Match OTP json:encode's map traversal, including maps over 32 keys.
+          fields
+          |> dict.fold([], fn(entries, key, value) {
+            [#(key, value), ..entries]
+          })
+          |> list.reverse
+          |> json.object
+        }),
+      ]),
+    ),
+  )
+  decode.success(case value {
+    None -> json.null()
+    Some(value) -> value
+  })
+}
+
+fn json_array_decoder() -> decode.Decoder(json.Json) {
+  use original <- decode.then(decode.dynamic)
+  use elements <- decode.then(decode.list(decode.dynamic))
+  // The standard decoder also accepts tuples and truncates improper lists.
+  case original == dynamic.list(elements) {
+    False -> decode.failure(json.null(), "JSON array")
+    True ->
+      decode.map(decode.list(json_value_decoder()), json.preprocessed_array)
+  }
 }
 
 fn summary_entry_decoder() -> decode.Decoder(SummaryEntry) {
