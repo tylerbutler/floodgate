@@ -583,10 +583,11 @@ pub fn rest(
         Ok(_) -> tenant_regenerate_secret_response(storage, id, slot)
       }
     http.Post, ["documents", tenant] -> {
-      use body <- body_response(read_body(req))
       case authorize_tenant_write(req, config, tenant) {
-        Error(e) -> auth_error_response(e)
+        Error(e) ->
+          auth_error_response(e) |> response.set_header("connection", "close")
         Ok(_) -> {
+          use body <- body_response(read_body(req))
           // Levee: `params["id"] || generate_document_id()`.
           let document_id = case requested_document_id(body) {
             Some(id) -> id
@@ -603,23 +604,26 @@ pub fn rest(
       }
     }
     http.Get, ["documents", tenant, "session", document_id] -> {
-      case
-        authorize_read(req, config, tenant, document_id),
-        session.exists(document_session, topic(tenant, document_id))
-      {
-        Error(e), _ -> auth_error_response(e)
-        Ok(_), Error(Nil) -> storage_unavailable()
-        Ok(_), Ok(False) -> not_found()
-        Ok(_), Ok(True) ->
-          json.object([
-            #("ordererUrl", json.string(public_url)),
-            #("historianUrl", json.string(public_url <> "/repos/" <> tenant)),
-            #("deltaStreamUrl", json.string(public_url)),
-            #("isSessionAlive", json.bool(True)),
-            #("isSessionActive", json.bool(True)),
-          ])
-          |> json.to_string
-          |> json_response(200)
+      case authorize_read(req, config, tenant, document_id) {
+        Error(e) -> auth_error_response(e)
+        Ok(_) ->
+          case session.exists(document_session, topic(tenant, document_id)) {
+            Error(Nil) -> storage_unavailable()
+            Ok(False) -> not_found()
+            Ok(True) ->
+              json.object([
+                #("ordererUrl", json.string(public_url)),
+                #(
+                  "historianUrl",
+                  json.string(public_url <> "/repos/" <> tenant),
+                ),
+                #("deltaStreamUrl", json.string(public_url)),
+                #("isSessionAlive", json.bool(True)),
+                #("isSessionActive", json.bool(True)),
+              ])
+              |> json.to_string
+              |> json_response(200)
+          }
       }
     }
     http.Get, ["documents", tenant, document_id, "deltas"] ->
@@ -817,64 +821,68 @@ fn token_mint_response(
   req: request.Request(HttpBody),
   tenant: String,
 ) -> response.Response(mist.ResponseData) {
-  case
-    store.get_tenant_secrets(config.storage, tenant),
-    config.token_mint_secret,
-    request.get_header(req, "authorization")
-  {
-    Error(store.Unavailable), _, _ -> storage_unavailable()
-    Error(store.NotFound), _, _ -> unauthorized()
-    _, None, _ -> not_found()
-    _, _, Error(_) -> unauthorized()
-    Ok(#(secret1, _secret2)), Some(mint_secret), Ok(authorization) ->
-      // The mint credential is floodgate's own, with no levee counterpart, so
-      // it keeps the opaque rejection rather than levee's auth-plug wording.
-      case auth.verify_token_mint_authorization(authorization, mint_secret) {
-        Error(_) -> unauthorized()
-        Ok(Nil) -> {
-          use body <- body_response(read_body(req))
-          case decode_token_mint_request(body) {
-            Error(_) -> bad_request()
-            Ok(mint_request) ->
-              case mint_request.tenant_id {
-                Some(body_tenant) if body_tenant != tenant -> unauthorized()
-                Some(_) | None -> {
-                  let expires_in = 3600
-                  let token =
-                    auth.mint_token(
-                      tenant,
-                      mint_request.document_id,
-                      [
-                        "doc:read",
-                        "doc:write",
-                        "summary:read",
-                        "summary:write",
-                      ],
-                      config.token_mint_user_id,
-                      // Mint with the primary slot; verification tries both —
-                      // see `authorize_topic_token`/the `authorize_*` REST
-                      // helpers below.
-                      secret1,
-                      now_seconds(),
-                      expires_in,
-                    )
-                  json.object([
-                    #("jwt", json.string(token)),
-                    #("expiresIn", json.int(expires_in)),
-                    #(
-                      "user",
+  case config.token_mint_secret {
+    None -> not_found() |> response.set_header("connection", "close")
+    Some(mint_secret) ->
+      case
+        store.get_tenant_secrets(config.storage, tenant),
+        request.get_header(req, "authorization")
+      {
+        Error(store.Unavailable), _ -> storage_unavailable()
+        Error(store.NotFound), _ -> unauthorized()
+        _, Error(_) -> unauthorized()
+        Ok(#(secret1, _secret2)), Ok(authorization) ->
+          // The mint credential is floodgate's own, with no levee counterpart, so
+          // it keeps the opaque rejection rather than levee's auth-plug wording.
+          case
+            auth.verify_token_mint_authorization(authorization, mint_secret)
+          {
+            Error(_) -> unauthorized()
+            Ok(Nil) -> {
+              use body <- body_response(read_body(req))
+              case decode_token_mint_request(body) {
+                Error(_) -> bad_request()
+                Ok(mint_request) ->
+                  case mint_request.tenant_id {
+                    Some(body_tenant) if body_tenant != tenant -> unauthorized()
+                    Some(_) | None -> {
+                      let expires_in = 3600
+                      let token =
+                        auth.mint_token(
+                          tenant,
+                          mint_request.document_id,
+                          [
+                            "doc:read",
+                            "doc:write",
+                            "summary:read",
+                            "summary:write",
+                          ],
+                          config.token_mint_user_id,
+                          // Mint with the primary slot; verification tries both —
+                          // see `authorize_topic_token`/the `authorize_*` REST
+                          // helpers below.
+                          secret1,
+                          now_seconds(),
+                          expires_in,
+                        )
                       json.object([
-                        #("id", json.string(config.token_mint_user_id)),
-                        #("name", json.string(config.token_mint_user_name)),
-                      ]),
-                    ),
-                  ])
-                  |> json.to_string
-                  |> json_response(200)
-                }
+                        #("jwt", json.string(token)),
+                        #("expiresIn", json.int(expires_in)),
+                        #(
+                          "user",
+                          json.object([
+                            #("id", json.string(config.token_mint_user_id)),
+                            #("name", json.string(config.token_mint_user_name)),
+                          ]),
+                        ),
+                      ])
+                      |> json.to_string
+                      |> json_response(200)
+                    }
+                  }
               }
+            }
           }
-        }
       }
   }
 }
@@ -1215,12 +1223,11 @@ fn ref_response(
           }
       }
     http.Patch -> {
-      let claims = authorize_storage_write(req, config, tenant)
-      let body = read_body(req)
-      case claims {
-        Error(e) -> auth_error_response(e)
+      case authorize_storage_write(req, config, tenant) {
+        Error(e) ->
+          auth_error_response(e) |> response.set_header("connection", "close")
         Ok(claims) -> {
-          use body <- body_response(body)
+          use body <- body_response(read_body(req))
           case decode_sha(body) {
             Error(_) -> bad_request()
             Ok(sha) ->
@@ -1315,48 +1322,51 @@ fn deltas_response(
   document_id: String,
   levee_envelope_by_default: Bool,
 ) -> response.Response(mist.ResponseData) {
-  case
-    authorize_read(req, config, tenant, document_id),
-    session.exists(document_session, topic(tenant, document_id))
-  {
-    Error(e), _ -> auth_error_response(e)
-    Ok(_), Error(Nil) -> storage_unavailable()
-    Ok(_), Ok(False) -> not_found()
-    Ok(_), Ok(True) -> {
-      let query =
-        uri.parse_query(req.query |> option.unwrap("")) |> result.unwrap([])
-      let from = case list.key_find(query, "from") {
-        Ok(value) -> int.parse(value) |> result.unwrap(-1)
-        Error(_) -> -1
+  case authorize_read(req, config, tenant, document_id) {
+    Error(e) -> auth_error_response(e)
+    Ok(_) ->
+      case session.exists(document_session, topic(tenant, document_id)) {
+        Error(Nil) -> storage_unavailable()
+        Ok(False) -> not_found()
+        Ok(True) -> {
+          let query =
+            uri.parse_query(req.query |> option.unwrap("")) |> result.unwrap([])
+          let from = case list.key_find(query, "from") {
+            Ok(value) -> int.parse(value) |> result.unwrap(-1)
+            Error(_) -> -1
+          }
+          let to = case list.key_find(query, "to") {
+            Ok(value) ->
+              int.parse(value) |> result.unwrap(9_223_372_036_854_775_807)
+            Error(_) -> 9_223_372_036_854_775_807
+          }
+          use stored_ops <- storage_response(session.since(
+            document_session,
+            topic(tenant, document_id),
+            from,
+          ))
+          let ops =
+            stored_ops
+            |> list.filter(fn(op) { op.0 <= to })
+            |> list.sort(fn(a, b) { int.compare(a.0, b.0) })
+            |> list.take(2000)
+          let messages =
+            json.preprocessed_array(list.map(
+              ops,
+              session.stored_message_to_json,
+            ))
+          let authorization =
+            request.get_header(req, "authorization") |> option.from_result
+          let envelope =
+            levee_envelope_by_default
+            && !is_routerlicious_delta_fetch(authorization, query)
+          let body = case envelope {
+            True -> json.object([#("value", messages)])
+            False -> messages
+          }
+          body |> json.to_string |> json_response(200)
+        }
       }
-      let to = case list.key_find(query, "to") {
-        Ok(value) ->
-          int.parse(value) |> result.unwrap(9_223_372_036_854_775_807)
-        Error(_) -> 9_223_372_036_854_775_807
-      }
-      use stored_ops <- storage_response(session.since(
-        document_session,
-        topic(tenant, document_id),
-        from,
-      ))
-      let ops =
-        stored_ops
-        |> list.filter(fn(op) { op.0 <= to })
-        |> list.sort(fn(a, b) { int.compare(a.0, b.0) })
-        |> list.take(2000)
-      let messages =
-        json.preprocessed_array(list.map(ops, session.stored_message_to_json))
-      let authorization =
-        request.get_header(req, "authorization") |> option.from_result
-      let envelope =
-        levee_envelope_by_default
-        && !is_routerlicious_delta_fetch(authorization, query)
-      let body = case envelope {
-        True -> json.object([#("value", messages)])
-        False -> messages
-      }
-      body |> json.to_string |> json_response(200)
-    }
   }
 }
 

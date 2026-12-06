@@ -506,6 +506,60 @@ fn eviction_test_store(
   eviction_test_store_at(unique_directory(), max_open)
 }
 
+pub fn document_store_missing_reads_at_cap_preserve_the_live_table_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, registry) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let live = store.topic("missing-at-cap", "live")
+  let missing = store.topic("missing-at-cap", "missing")
+  let assert Ok(Nil) = document_store.put_op(documents, live, 1, "live-op")
+  let assert [#(_, entry)] = registry_lookup(registry, live)
+  let table = entry.0
+
+  document_store.get_ops(documents, missing) |> should.equal(Ok([]))
+  document_store.get_summary(documents, missing)
+  |> should.equal(Error(store.NotFound))
+  document_store.get_object(documents, missing, "sha")
+  |> should.equal(Error(store.NotFound))
+  document_store.has_marker(documents, missing) |> should.equal(Ok(False))
+
+  document_store.exists(documents, missing) |> should.equal(Ok(False))
+  document_store.open_count(documents) |> should.equal(1)
+  registry_lookup(registry, live) |> should.equal([#(live, entry)])
+  set.to_list(table)
+  |> should.be_ok
+  |> should.equal([#(#("o", "1"), "live-op")])
+}
+
+pub fn document_store_file_inspection_errors_at_cap_preserve_the_live_table_test() -> Nil {
+  let directory = unique_directory()
+  let #(documents, owner, registry) = eviction_test_store_at(directory, "1")
+  use <- exception.defer(fn() { stop_document_owner(owner, directory) })
+  let live = store.topic("inspection-at-cap", "live")
+  let damaged = store.topic("inspection-at-cap", "damaged")
+  let assert Ok(Nil) = document_store.put_op(documents, live, 1, "live-op")
+  let assert [#(_, entry)] = registry_lookup(registry, live)
+  let path =
+    directory
+    <> "/documents/t"
+    <> { bit_array.from_string("inspection-at-cap") |> bit_array.base16_encode }
+    <> "/d"
+    <> { bit_array.from_string("damaged") |> bit_array.base16_encode }
+    <> ".dets"
+  let assert Ok(Nil) = ensure_directory(path)
+
+  document_store.get_ops(documents, damaged) |> should.equal(Error(Nil))
+  document_store.get_summary(documents, damaged)
+  |> should.equal(Error(store.Unavailable))
+  document_store.get_object(documents, damaged, "sha")
+  |> should.equal(Error(store.Unavailable))
+  document_store.open_count(documents) |> should.equal(1)
+  registry_lookup(registry, live) |> should.equal([#(live, entry)])
+  set.to_list(entry.0)
+  |> should.be_ok
+  |> should.equal([#(#("o", "1"), "live-op")])
+}
+
 fn eviction_test_store_at(
   directory: String,
   max_open: String,

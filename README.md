@@ -338,15 +338,27 @@ POST   /repos/:tenant/git/{blobs,trees,commits}       Create a git object
 GET    /repos/:tenant/git/{blobs,trees,commits}/:sha  Read a git object
 ```
 
+For ordinary document-create and git-write requests, Floodgate authorizes the
+caller before it consumes the body. Session discovery, deltas, and historian
+reads authorize before document storage access. Read-only requests for missing
+document files do not evict active tables at the open-file cap.
+Early document-create and git-ref PATCH auth rejections close the HTTP/1.1
+connection so unread bodies cannot become subsequent requests.
+
+Floodgate returns `404` and closes the connection for token minting when
+`FLOODGATE_TOKEN_MINT_SECRET` is unset, without a tenant-secret lookup or body read.
+
 HTTP request bodies are limited to 4,000,000 bytes, independently of the
-WebSocket frame limit. A body that exceeds this limit returns `413`; invalid
-UTF-8 or a malformed body returns `400`. These failures do not create an empty
-document or initial summary.
+WebSocket frame limit. For an authorized ordinary request, a body that exceeds
+this limit returns `413`; invalid UTF-8 or a malformed body returns `400`.
+These failures do not create an empty document or initial summary.
 
 RestLess form tunneling uses `POST` with
 `Content-Type: application/x-www-form-urlencoded;restless` and applies only to
 the supported `/documents`, `/deltas`, and `/repos` route paths above. The
 envelope can supply the method, repeated `header` fields, and a `body` field.
+Floodgate must read this bounded envelope before it can verify tunneled
+credentials.
 Tunneled authorization does not require an additional outer credential. A header's
 value is trimmed after the first colon; a space after the colon is optional.
 An omitted tunneled body is empty. Floodgate does not use
