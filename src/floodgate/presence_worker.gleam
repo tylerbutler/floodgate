@@ -215,21 +215,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           actor.continue(retrack(state, client_id, previous, meta))
       }
 
-    // A client asking to leave something it never joined is a no-op, and must
-    // stay a cheap one: a duplicate leave, or one racing the socket's own
-    // cleanup, is ordinary traffic rather than an error.
-    Leave(client_id:) ->
-      case dict.get(state.tracked, client_id) {
-        Error(Nil) -> actor.continue(state)
-        Ok(_) -> untracked(state, client_id)
-      }
-
-    // Unguarded, unlike `Leave`: this map is the only record that a session was
+    // Unguarded: this map is the only record that a session was
     // ever tracked, and it does not survive a restart of this actor. Asking
     // beryl unconditionally is what stops a worker crash stranding live sessions
     // in the roster forever, since a guarded cleanup would find an empty map and
     // decide there was nothing to remove. Beryl no-ops on an unknown session.
-    Cleanup(client_id:) -> untracked(state, client_id)
+    Leave(client_id:) | Cleanup(client_id:) -> untracked(state, client_id)
   }
 }
 

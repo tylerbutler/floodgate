@@ -28,6 +28,7 @@ import shared_store_test_support as shared
 import shelf
 import shelf/bag
 import shelf/set
+import summary_fixture
 
 /// A fresh, unique on-disk data directory so each run starts from empty DETS
 /// (shelf persists via WriteThrough, so reused dirs would leak state between
@@ -102,7 +103,7 @@ pub fn shelf_recovers_failed_publication_after_closing_document_files_test() -> 
 pub fn supervised_memory_backend_restarts_after_a_crash_test() -> Nil {
   let name = memory_store.new_name()
   let backend = memory_store.from_name(name)
-  let assert Ok(#(_channels, _session)) =
+  let assert Ok(#(_channels, document_session)) =
     floodgate.start_with_backend(
       "memory-restart",
       "memory-restart-secret",
@@ -110,6 +111,8 @@ pub fn supervised_memory_backend_restarts_after_a_crash_test() -> Nil {
     )
 
   let topic = "document:memory-restart:doc"
+  session.join(document_session, topic, "before-restart") |> should.be_ok
+  let old_owner = session.owner(document_session) |> should.be_ok
   let assert Ok(Nil) = store.put_document(backend, topic)
   { store.has_document(backend, topic) |> should.be_ok } |> should.be_true
 
@@ -119,6 +122,22 @@ pub fn supervised_memory_backend_restarts_after_a_crash_test() -> Nil {
   // The supervisor restarts it under the same name; the same `Backend` value
   // still reaches it.
   await_restart(name, pid, 100)
+  runtime.await(
+    fn() {
+      case session.owner(document_session) {
+        Ok(owner) ->
+          owner != old_owner
+          && case store.get_tenant_secrets(backend, "memory-restart") {
+            Ok(#(secret, _)) -> secret == "memory-restart-secret"
+            Error(_) -> False
+          }
+        Error(Nil) -> False
+      }
+    },
+    100,
+  )
+  session.clients(document_session, topic) |> should.equal(Ok([]))
+  session.sequence_number(document_session, topic) |> should.equal(Ok(0))
   { store.has_document(backend, topic) |> should.be_ok } |> should.be_false
   let assert Ok(Nil) = store.put_document(backend, topic)
   { store.has_document(backend, topic) |> should.be_ok } |> should.be_true
@@ -132,6 +151,7 @@ pub fn supervised_shelf_backend_restarts_and_rehydrates_test() -> Nil {
   let topic = store.topic(tenant, "doc")
   let assert Ok(#(_channels, document_session)) =
     floodgate.start_with_backend(tenant, "shelf-restart-secret", backend)
+  let old_session_owner = session.owner(document_session) |> should.be_ok
 
   { session.create(document_session, topic) |> should.be_ok } |> should.be_false
   { session.join(document_session, topic, "c1") |> should.be_ok }
@@ -140,7 +160,10 @@ pub fn supervised_shelf_backend_restarts_and_rehydrates_test() -> Nil {
     session.submit(document_session, topic, "c1", 1, 0, "durable-op")
     |> should.be_ok
   }
-  let assert Ok(Nil) = store.put_summary(backend, topic, "summary-1", 1)
+  let summary_tree = summary_fixture.tree(backend, topic, "summary")
+  let summary_sha =
+    summary_fixture.commit(backend, topic, summary_tree, [], "summary")
+  let assert Ok(Nil) = store.put_summary(backend, topic, summary_sha, 1)
   let assert Ok(Nil) = store.put_object(backend, topic, "blob-1", "blob-body")
   store.create_ref(backend, tenant, "refs/heads/main", "blob-1")
   |> should.equal(Ok(True))
@@ -148,15 +171,24 @@ pub fn supervised_shelf_backend_restarts_and_rehydrates_test() -> Nil {
   let assert Ok(pid) = process.subject_owner(process.named_subject(name))
   process.kill(pid)
 
-  // Document data stays available from document_store while the shared owner restarts.
+  // Durable document data survives the dependent document-store restart.
   { store.get_ops(backend, topic) |> should.be_ok }
   |> should.equal([#(1, "durable-op")])
   let restarted_pid = await_shelf_restart(name, pid, 500)
   { restarted_pid == pid } |> should.be_false
+  runtime.await(
+    fn() {
+      case session.owner(document_session) {
+        Ok(owner) -> owner != old_session_owner
+        Error(Nil) -> False
+      }
+    },
+    500,
+  )
 
   { session.sequence_number(document_session, topic) |> should.be_ok }
   |> should.equal(1)
-  store.get_summary(backend, topic) |> should.equal(Ok(#("summary-1", 1)))
+  store.get_summary(backend, topic) |> should.equal(Ok(#(summary_sha, 1)))
   store.get_object(backend, topic, "blob-1") |> should.equal(Ok("blob-body"))
   { store.list_refs(backend, tenant) |> should.be_ok }
   |> should.equal([#("refs/heads/main", "blob-1")])
@@ -978,6 +1010,50 @@ pub fn runtime_supervisor_stops_children_when_its_caller_exits_test() -> Nil {
     |> process.selector_receive(1000)
   process.is_alive(owner) |> should.be_false
   process.is_alive(worker) |> should.be_false
+}
+
+pub fn owned_shutdown_waits_for_the_child_down_before_owner_exit_test() -> Nil {
+  let ready = process.new_subject()
+  let shutting_down = process.new_subject()
+  let _parent =
+    process.spawn_unlinked(fn() {
+      let stop = process.new_subject()
+      let owned =
+        store.start_owned(fn() {
+          actor.new_with_initialiser(1000, fn(self) {
+            process.trap_exits(True)
+            Ok(
+              actor.initialised(Nil)
+              |> actor.selecting(
+                process.new_selector()
+                |> process.select_trapped_exits(fn(exit) { exit }),
+              )
+              |> actor.returning(self),
+            )
+          })
+          |> actor.on_message(fn(_, _exit) {
+            let release = process.new_subject()
+            process.send(shutting_down, release)
+            process.receive_forever(release)
+            actor.stop()
+          })
+          |> actor.start
+        })
+        |> should.be_ok
+      process.send(ready, #(owned.pid, stop))
+      process.receive_forever(stop)
+    })
+  let #(owner, stop) = process.receive(ready, 1000) |> should.be_ok
+  let monitor = process.monitor(owner)
+  process.send(stop, Nil)
+  let release = process.receive(shutting_down, 1000) |> should.be_ok
+  process.is_alive(owner) |> should.be_true
+  process.send(release, Nil)
+  let assert Ok(process.ProcessDown(_, _, process.Normal)) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+  process.demonitor_process(monitor)
 }
 
 pub fn eager_shelf_owners_and_resources_follow_embedding_lifetime_test() -> Nil {

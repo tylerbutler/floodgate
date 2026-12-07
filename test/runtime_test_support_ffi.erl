@@ -1,7 +1,8 @@
 %% Test-only normalization for known VM observations. No resource ownership is
 %% transferred and no exceptions are hidden; disappearing resources are absent.
 -module(runtime_test_support_ffi).
--export([monitors/1, monitors_process/2, messages/0, message_count_for/1,
+-export([monitors/1, monitored_processes/1, monitors_process/2,
+         messages/0, message_count_for/1,
          registered_name/1,
          ets_owner/1, table_alive/1, file_alive/1,
          with_environment/3, environment_present/1, environment_equals/2,
@@ -17,6 +18,14 @@ monitors(Pid) ->
     case erlang:process_info(Pid, monitors) of
         undefined -> {error, nil};
         {monitors, Entries} -> {ok, Entries}
+    end.
+
+-spec monitored_processes(pid()) -> {ok, [pid()]} | {error, nil}.
+monitored_processes(Pid) ->
+    case monitors(Pid) of
+        {error, nil} -> {error, nil};
+        {ok, Entries} ->
+            {ok, [Target || {process, Target} <- Entries, is_pid(Target)]}
     end.
 
 -spec monitors_process(observed_monitor(), pid()) -> boolean().

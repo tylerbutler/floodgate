@@ -141,6 +141,22 @@ return an unavailable result instead of crashing the document actor. Calls to a
 named actor stay bound to the PID that was monitored; a replacement cannot
 receive a request intended for the previous process.
 
+The runtime restarts dependent socket and session processes after storage,
+registration, or presence failures. A memory-store restart discards its data,
+re-seeds the configured tenant, and closes existing sockets; clients must
+reconnect. Persistent storage retains its existing tenant secrets. The session
+factory and registry restart together.
+
+Document actors monitor their owning channels. An abnormal channel exit removes
+its Fluid roster entry and sequencing membership, then announces its departure
+to remaining clients. Storage failures still return errors or stop the document
+actor; a timeout does not replay a write. Runtime lifetime owners wait for their
+owned tree to exit before completing shutdown.
+
+Embedded callers must handle the `Result` returned by `session.clients` and
+`session.roster`. `document_channel.new_registration` allocates a named handle;
+start it with `registration_child_spec` in the owning runtime tree.
+
 ### Limits
 
 `FLOODGATE_ALLOWED_ORIGINS` applies to **both** socket endpoints. Non-browser clients —

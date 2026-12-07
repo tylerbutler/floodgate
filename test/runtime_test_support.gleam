@@ -30,6 +30,12 @@ pub fn message_count() -> Int {
 @external(erlang, "runtime_test_support_ffi", "message_count_for")
 pub fn message_count_for(pid: process.Pid) -> Result(Int, Nil)
 
+/// Snapshot of a local process's monitored concrete process PIDs.
+/// Excludes named and port monitors. A vanished process returns Error(Nil).
+/// Observation only: creates no monitors and does not guarantee target liveness.
+@external(erlang, "runtime_test_support_ffi", "monitored_processes")
+pub fn monitored_processes(pid: process.Pid) -> Result(List(process.Pid), Nil)
+
 pub fn named_processes(prefix: String) -> List(process.Pid) {
   processes()
   |> list.filter(fn(pid) {

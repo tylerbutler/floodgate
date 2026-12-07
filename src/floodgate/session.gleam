@@ -111,6 +111,7 @@ pub type Message {
     client: String,
     join_data: String,
     timestamp: Int,
+    owner: Option(ClientOwner),
     reply: Subject(Result(ConnectionResult, Nil)),
   )
   Join(topic: String, client_id: String, reply: Subject(Result(Bool, Nil)))
@@ -206,6 +207,17 @@ pub type Message {
   /// document within the idle window. See `idle`.
   Sweep
   RetireEmpty(generation: Int)
+  ClientDown(process.Down)
+}
+
+pub opaque type ClientOwner {
+  ClientOwner(
+    pid: process.Pid,
+    client_id: String,
+    mode: Mode,
+    cleanup: fn() -> Nil,
+    departed: fn(Option(#(Int, String))) -> Nil,
+  )
 }
 
 /// Messages to the registry owner. Only ever sent on the cold path — an
@@ -317,6 +329,7 @@ type DocumentState {
     document: Option(Document),
     membership_reconciled: Bool,
     retirement_generation: Int,
+    client_monitors: dict.Dict(process.Monitor, ClientOwner),
   )
 }
 
@@ -355,8 +368,8 @@ fn start_owner(
   let idle_ms = idle_document_ms()
   actor.new_with_initialiser(1000, fn(self) {
     // The table belongs to this process, so it dies with it. That is what the
-    // RestForOne pairing in `child_spec` is for: the factory restarts after the
-    // owner, taking every now-unreachable document actor down with it.
+    // OneForAll pairing in `child_spec` restarts the factory and owner together,
+    // taking every now-unreachable document actor down with the registry.
     document_registry.open(registry)
     let selector =
       process.new_selector()
@@ -422,10 +435,10 @@ fn idle(state: DocumentState, idle_ms: Int) -> Bool {
 
 /// Supervisable child specification for a session.
 ///
-/// This is a `RestForOne` pair — the registry owner, then the factory that
-/// starts document actors — and the order is load-bearing. The owner owns the
+/// This is a `OneForAll` pair — the factory, then the registry owner — so the
+/// owner cannot accept work before the factory starts. The owner owns the
 /// registry's ETS table, so if it dies the table dies with it and every running
-/// document actor becomes unreachable; restarting the factory after it takes
+/// document actor becomes unreachable; restarting the factory with it takes
 /// those actors down rather than leaving them holding state nobody can find.
 ///
 /// Per-document state is rebuilt lazily from persisted ops and summaries, so a
@@ -441,11 +454,11 @@ pub fn child_spec(
   // session and never dynamically — the ChildSpecification holds this closure,
   // so a supervised restart reuses the same name rather than minting another.
   let factory = new_factory_name()
-  static_supervisor.new(static_supervisor.RestForOne)
+  static_supervisor.new(static_supervisor.OneForAll)
+  |> static_supervisor.add(document_factory(factory))
   |> static_supervisor.add(
     supervision.worker(fn() { start_owner(name, storage, factory) }),
   )
-  |> static_supervisor.add(document_factory(factory))
   |> static_supervisor.supervised
 }
 
@@ -490,11 +503,11 @@ pub fn start_with_backend(
   let name = new_name()
   let factory = new_factory_name()
   use _ <- result.try(
-    static_supervisor.new(static_supervisor.RestForOne)
+    static_supervisor.new(static_supervisor.OneForAll)
+    |> static_supervisor.add(document_factory(factory))
     |> static_supervisor.add(
       supervision.worker(fn() { start_owner(name, storage, factory) }),
     )
-    |> static_supervisor.add(document_factory(factory))
     |> store.start_supervisor,
   )
   Ok(from_name(name, storage))
@@ -638,6 +651,54 @@ pub fn connect(
   join_data: String,
   timestamp: Int,
 ) -> Result(ConnectionResult, Nil) {
+  connect_with_owner(
+    session,
+    topic,
+    client_id,
+    mode,
+    client,
+    join_data,
+    timestamp,
+    None,
+  )
+}
+
+/// Connect from the owning channel process. Its death removes live membership
+/// even when the runtime cannot run the channel's termination callback.
+pub fn connect_owned(
+  session: Session,
+  topic: String,
+  client_id: String,
+  mode: Mode,
+  client: String,
+  join_data: String,
+  timestamp: Int,
+  cleanup: fn() -> Nil,
+  departed: fn(Option(#(Int, String))) -> Nil,
+) -> Result(ConnectionResult, Nil) {
+  let owner = ClientOwner(process.self(), client_id, mode, cleanup, departed)
+  connect_with_owner(
+    session,
+    topic,
+    client_id,
+    mode,
+    client,
+    join_data,
+    timestamp,
+    Some(owner),
+  )
+}
+
+fn connect_with_owner(
+  session: Session,
+  topic: String,
+  client_id: String,
+  mode: Mode,
+  client: String,
+  join_data: String,
+  timestamp: Int,
+  owner: Option(ClientOwner),
+) -> Result(ConnectionResult, Nil) {
   call_document(session, topic, 1000, Connect(
     topic,
     client_id,
@@ -645,6 +706,7 @@ pub fn connect(
     client,
     join_data,
     timestamp,
+    owner,
     _,
   ))
   |> result.flatten
@@ -802,19 +864,26 @@ pub fn since(
   |> result.map(list.filter(_, fn(op) { op.0 > sequence_number }))
 }
 
-pub fn clients(session: Session, topic: String) -> List(String) {
+pub fn clients(session: Session, topic: String) -> Result(List(String), Nil) {
   case document_registry.lookup(registry(session), topic) {
-    Ok(subject) -> process.call(subject, 1000, Clients(topic, _))
+    Ok(subject) ->
+      safe_call.call(subject, 1000, Clients(topic, _))
+      |> result.replace_error(Nil)
     // A document with no actor has no presence: `document_state.rehydrate` starts
     // with an empty roster, so the old code's answer here was `[]` too.
-    Error(Nil) -> []
+    Error(Nil) -> Ok([])
   }
 }
 
-pub fn roster(session: Session, topic: String) -> List(#(String, String)) {
+pub fn roster(
+  session: Session,
+  topic: String,
+) -> Result(List(#(String, String)), Nil) {
   case document_registry.lookup(registry(session), topic) {
-    Ok(subject) -> process.call(subject, 1000, Roster(topic, _))
-    Error(Nil) -> []
+    Ok(subject) ->
+      safe_call.call(subject, 1000, Roster(topic, _))
+      |> result.replace_error(Nil)
+    Error(Nil) -> Ok([])
   }
 }
 
@@ -1065,10 +1134,12 @@ fn start_child(
 ) -> actor.Next(OwnerState, OwnerMessage) {
   let argument = #(topic, state.storage, state.registry, state.idle_ms)
   case
-    factory_supervisor.start_child(
-      factory_supervisor.get_by_name(state.factory),
-      argument,
-    )
+    recover_factory_start(fn() {
+      factory_supervisor.start_child(
+        factory_supervisor.get_by_name(state.factory),
+        argument,
+      )
+    })
   {
     Ok(started) -> {
       document_registry.insert(state.registry, topic, started.data)
@@ -1088,6 +1159,13 @@ fn start_child(
   }
 }
 
+// Preserve the typed child start result; recover only supervisor call failures.
+// A timeout is indeterminate: this adapter never retries or replays the start.
+@external(erlang, "floodgate_ffi", "recover_factory_start")
+fn recover_factory_start(
+  start: fn() -> Result(actor.Started(data), actor.StartError),
+) -> Result(actor.Started(data), actor.StartError)
+
 // ── The document actor ─────────────────────────────────────────────────────
 
 /// Start the actor for one document. The factory's template, so this is only
@@ -1103,7 +1181,13 @@ fn start_document(
       document: None,
       membership_reconciled: False,
       retirement_generation: 0,
+      client_monitors: dict.new(),
     ))
+    |> actor.selecting(
+      process.new_selector()
+      |> process.select(self)
+      |> process.select_monitors(ClientDown),
+    )
     |> actor.returning(self)
     |> Ok
   })
@@ -1272,6 +1356,40 @@ fn sequence_leave(
   )
 }
 
+fn forget_client(state: DocumentState, client_id: String) -> DocumentState {
+  let monitors =
+    dict.filter(state.client_monitors, fn(monitor, owner) {
+      case owner.client_id == client_id {
+        True -> {
+          process.demonitor_process(monitor)
+          False
+        }
+        False -> True
+      }
+    })
+  DocumentState(..state, client_monitors: monitors)
+}
+
+fn monitor_client(
+  state: DocumentState,
+  client_id: String,
+  owner: Option(ClientOwner),
+) -> DocumentState {
+  let state = forget_client(state, client_id)
+  case owner {
+    None -> state
+    Some(owner) ->
+      DocumentState(
+        ..state,
+        client_monitors: dict.insert(
+          state.client_monitors,
+          process.monitor(owner.pid),
+          owner,
+        ),
+      )
+  }
+}
+
 fn handle(
   topic: String,
   storage: store.Backend,
@@ -1281,6 +1399,59 @@ fn handle(
   message: Message,
 ) -> actor.Next(DocumentState, Message) {
   case message {
+    ClientDown(down) -> {
+      let monitor = case down {
+        process.ProcessDown(monitor:, ..) | process.PortDown(monitor:, ..) ->
+          monitor
+      }
+      case dict.get(state.client_monitors, monitor) {
+        Error(Nil) -> actor.continue(state)
+        Ok(owner) -> {
+          let state = forget_client(state, owner.client_id)
+          owner.cleanup()
+          case state.document {
+            None -> continue_or_retire(state)
+            Some(document) ->
+              case dict.has_key(document.presence, owner.client_id) {
+                False -> actor.continue(state)
+                True -> {
+                  let #(document, op) = case owner.mode {
+                    Write -> {
+                      let #(document, op) =
+                        sequence_leave(
+                          storage,
+                          topic,
+                          document,
+                          owner.client_id,
+                          now_seconds() * 1000,
+                        )
+                      #(document, Some(op))
+                    }
+                    Read -> #(
+                      Document(
+                        ..document,
+                        presence: dict.delete(
+                          document.presence,
+                          owner.client_id,
+                        ),
+                      ),
+                      None,
+                    )
+                  }
+                  owner.departed(op)
+                  cache(
+                    state,
+                    Document(
+                      ..document,
+                      last_touched_ms: document_state.now_ms(),
+                    ),
+                  )
+                }
+              }
+          }
+        }
+      }
+    }
     PublishedSummary(reply) -> {
       case recover_document(storage, topic, state) {
         Error(error) -> {
@@ -1380,7 +1551,7 @@ fn handle(
           }
       }
     }
-    Connect(topic, client_id, mode, client, join_data, timestamp, reply) -> {
+    Connect(topic, client_id, mode, client, join_data, timestamp, owner, reply) -> {
       use existing <- read_or_reply(
         already_exists(storage, topic, state),
         reply,
@@ -1435,7 +1606,11 @@ fn handle(
             )),
           )
           cache(
-            DocumentState(..state, membership_reconciled: True),
+            monitor_client(
+              DocumentState(..state, membership_reconciled: True),
+              client_id,
+              owner,
+            ),
             Document(
               ..document,
               sequence_state: sequence_state,
@@ -1462,7 +1637,11 @@ fn handle(
             )),
           )
           cache(
-            DocumentState(..state, membership_reconciled: True),
+            monitor_client(
+              DocumentState(..state, membership_reconciled: True),
+              client_id,
+              owner,
+            ),
             Document(
               ..document,
               presence: dict.insert(document.presence, client_id, client),
@@ -1580,6 +1759,7 @@ fn handle(
       )
     }
     Leave(_, client_id) -> {
+      let state = forget_client(state, client_id)
       case state.document {
         None -> continue_or_retire(state)
         Some(document) ->
@@ -1598,6 +1778,7 @@ fn handle(
       }
     }
     LeavePresence(_, client_id) -> {
+      let state = forget_client(state, client_id)
       case state.document {
         None -> continue_or_retire(state)
         Some(document) ->
@@ -1627,7 +1808,7 @@ fn handle(
           message,
         )),
       )
-      cache(state, document)
+      cache(forget_client(state, client_id), document)
     }
     Submit(
       topic,

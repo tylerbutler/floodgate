@@ -167,9 +167,101 @@ pub fn membership_read_failure_preserves_the_cached_actor_and_roster_test() -> N
   |> should.equal(Error(Nil))
   session.document_owner(document_session, topic) |> should.equal(Ok(owner))
   process.is_alive(owner) |> should.be_true
-  session.roster(document_session, topic) |> should.equal([])
+  session.roster(document_session, topic) |> should.equal(Ok([]))
   backend.get_ops(topic) |> should.equal(Ok([]))
   session.sequence_number(document_session, topic) |> should.equal(Ok(0))
+}
+
+pub fn roster_reads_return_errors_when_the_busy_document_dies_test() -> Nil {
+  let backend = memory_store.new() |> should.be_ok
+  let reads = process.new_subject()
+  let controlled =
+    store.Backend(..backend, has_document: fn(_) {
+      block_read(reads)
+      Ok(False)
+    })
+  let document_session = session.start_with_backend(controlled) |> should.be_ok
+  let topic = store.topic("lifecycle", "busy-roster")
+  let created = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        created,
+        session.create_initialized(document_session, topic, fn() { Ok(None) }),
+      )
+    })
+  let #(document_pid, _) = process.receive(reads, 1000) |> should.be_ok
+  let clients = process.new_subject()
+  let roster = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(clients, session.clients(document_session, topic))
+    })
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(roster, session.roster(document_session, topic))
+    })
+  runtime.await(fn() { runtime.message_count_for(document_pid) == Ok(2) }, 100)
+  process.kill(document_pid)
+  process.receive(clients, 1000) |> should.equal(Ok(Error(Nil)))
+  process.receive(roster, 1000) |> should.equal(Ok(Error(Nil)))
+  process.receive(created, 1000) |> should.equal(Ok(Error(Nil)))
+}
+
+pub fn factory_death_restarts_registry_and_document_actors_together_test() -> Nil {
+  let factories = runtime.named_processes("floodgate_documents")
+  let document_session = session.start() |> should.be_ok
+  let assert [factory] =
+    runtime.named_processes("floodgate_documents")
+    |> list.filter(fn(pid) { !list.contains(factories, pid) })
+  let topic = store.topic("lifecycle", "factory-restart")
+  session.join(document_session, topic, "writer") |> should.be_ok
+  let document_pid =
+    session.document_owner(document_session, topic) |> should.be_ok
+  let owner = session.owner(document_session) |> should.be_ok
+  process.kill(factory)
+  runtime.await(
+    fn() {
+      case session.owner(document_session) {
+        Ok(restarted) -> restarted != owner && !process.is_alive(document_pid)
+        Error(Nil) -> False
+      }
+    },
+    100,
+  )
+  session.clients(document_session, topic) |> should.equal(Ok([]))
+  session.join(document_session, topic, "after-restart") |> should.be_ok
+  session.clients(document_session, topic)
+  |> should.equal(Ok(["after-restart"]))
+}
+
+pub fn owned_reader_death_removes_roster_without_a_durable_leave_test() -> Nil {
+  let document_session = session.start() |> should.be_ok
+  let topic = store.topic("lifecycle", "reader-death")
+  let ready = process.new_subject()
+  let departed = process.new_subject()
+  let reader =
+    process.spawn_unlinked(fn() {
+      session.connect_owned(
+        document_session,
+        topic,
+        "reader",
+        session.Read,
+        "{}",
+        "{}",
+        1,
+        fn() { Nil },
+        fn(op) { process.send(departed, op) },
+      )
+      |> should.be_ok
+      process.send(ready, Nil)
+      process.receive_forever(process.new_subject())
+    })
+  process.receive(ready, 1000) |> should.be_ok
+  process.kill(reader)
+  process.receive(departed, 1000) |> should.equal(Ok(None))
+  session.clients(document_session, topic) |> should.equal(Ok([]))
+  session.since(document_session, topic, 0) |> should.equal(Ok([]))
 }
 
 pub fn publication_existence_failure_after_recovery_is_not_a_success_test() -> Nil {

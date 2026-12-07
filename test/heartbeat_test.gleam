@@ -88,13 +88,13 @@ pub fn socket_that_stops_heartbeating_is_evicted_and_closed_test() -> Nil {
   // Routing is a cast, so wait for the connect response before observing the
   // roster it was built from.
   let assert Ok(_connected) = process.receive(sent, 1000)
-  session.clients(document_session, topic) |> should.equal([socket_id])
+  session.clients(document_session, topic) |> should.equal(Ok([socket_id]))
 
   // Now go silent. No heartbeat ever arrives. The closer firing means the
   // The runtime has already run the channel's terminate, which returns the
   // client to the session.
   let assert Ok(Nil) = process.receive(closed, 2000)
-  session.clients(document_session, topic) |> should.equal([])
+  session.clients(document_session, topic) |> should.equal(Ok([]))
 }
 
 fn connect_frame(

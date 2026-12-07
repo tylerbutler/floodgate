@@ -11,6 +11,7 @@ import dewdrop/event as events
 import floodgate/auth
 import floodgate/git
 import floodgate/presence_worker
+import floodgate/safe_call
 import floodgate/session.{type Session}
 import floodgate/store
 import gleam/bool
@@ -23,6 +24,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
+import gleam/otp/supervision
 import gleam/pair
 import gleam/result
 import gleam/string
@@ -89,7 +91,11 @@ pub type DocumentInfo {
 }
 
 type Target {
-  Target(id: Int, sender: channel.Sender(DocumentInfo))
+  Target(
+    id: Int,
+    sender: channel.Sender(DocumentInfo),
+    monitor: process.Monitor,
+  )
 }
 
 type RegistrationState {
@@ -97,21 +103,23 @@ type RegistrationState {
     sockets: Option(beryl.Sockets),
     next_id: Int,
     targets: dict.Dict(String, Target),
+    monitors: dict.Dict(process.Monitor, #(String, Int)),
   )
 }
 
 /// Registry for targeted channel sends and presence-diff fan-out.
 pub opaque type Registration {
-  Registration(Subject(RegistrationMessage))
+  Registration(process.Name(RegistrationMessage))
 }
 
-type RegistrationMessage {
+pub opaque type RegistrationMessage {
   StopRegistration
   SetSockets(beryl.Sockets)
   RegisterTarget(
     socket_id: String,
     topic: String,
     sender: channel.Sender(DocumentInfo),
+    owner: process.Pid,
     reply: Subject(Int),
   )
   UnregisterTarget(socket_id: String, topic: String, id: Int)
@@ -121,107 +129,202 @@ type RegistrationMessage {
     reply: Subject(Result(channel.Sender(DocumentInfo), Nil)),
   )
   BroadcastPresence(presence.Diff)
+  TargetDown(process.Down)
+  BroadcastDeparture(
+    topic: String,
+    client_id: String,
+    op: Option(#(Int, String)),
+  )
 }
 
-/// Allocate the runtime registry before building the Beryl child spec.
-pub fn new_registration() -> Result(Registration, actor.StartError) {
-  use started <- result.try(
-    store.start_owned(fn() {
-      actor.new(RegistrationState(None, 0, dict.new()))
-      |> actor.on_message(fn(state, message) {
-        case message {
-          StopRegistration -> actor.stop()
-          SetSockets(sockets) ->
-            actor.continue(RegistrationState(..state, sockets: Some(sockets)))
-          RegisterTarget(socket_id, topic, sender, reply) -> {
-            let id = state.next_id + 1
-            process.send(reply, id)
-            actor.continue(
-              RegistrationState(
-                ..state,
-                next_id: id,
-                targets: dict.insert(
-                  state.targets,
-                  target_key(socket_id, topic),
-                  Target(id, sender),
-                ),
-              ),
-            )
-          }
-          UnregisterTarget(socket_id, topic, id) -> {
-            let key = target_key(socket_id, topic)
-            let targets = case dict.get(state.targets, key) {
-              Ok(Target(id: registered_id, ..)) if registered_id == id ->
-                dict.delete(state.targets, key)
-              Ok(_) | Error(_) -> state.targets
-            }
-            actor.continue(RegistrationState(..state, targets: targets))
-          }
-          GetTarget(socket_id, topic, reply) -> {
-            let sender =
-              dict.get(state.targets, target_key(socket_id, topic))
-              |> result.map(fn(target) { target.sender })
+/// Allocate a restart-stable registry handle before building the runtime.
+pub fn new_registration() -> Registration {
+  Registration(process.new_name("floodgate_registration"))
+}
 
-            process.send(reply, sender)
-            actor.continue(state)
+pub fn registration_child_spec(
+  registration: Registration,
+  sockets: beryl.Sockets,
+) -> supervision.ChildSpecification(Subject(RegistrationMessage)) {
+  let Registration(name) = registration
+  supervision.worker(fn() {
+    actor.new_with_initialiser(1000, fn(self) {
+      Ok(
+        actor.initialised(RegistrationState(
+          Some(sockets),
+          0,
+          dict.new(),
+          dict.new(),
+        ))
+        |> actor.selecting(
+          process.new_selector()
+          |> process.select(self)
+          |> process.select_monitors(TargetDown),
+        )
+        |> actor.returning(self),
+      )
+    })
+    |> actor.on_message(fn(state, message) {
+      case message {
+        StopRegistration -> actor.stop()
+        SetSockets(sockets) ->
+          actor.continue(RegistrationState(..state, sockets: Some(sockets)))
+        RegisterTarget(socket_id, topic, sender, owner, reply) -> {
+          let key = target_key(socket_id, topic)
+          let state = case dict.get(state.targets, key) {
+            Ok(previous) -> remove_target(state, key, previous.id)
+            Error(_) -> state
           }
-          BroadcastPresence(diff) -> {
-            case state.sockets {
-              None -> Nil
-              Some(sockets) ->
-                presence.diff_topics(diff)
-                |> list.each(fn(topic) {
-                  let target = case presence.diff_scope(diff) {
-                    presence.LocalNode -> Error(Nil)
-                    presence.Cluster ->
-                      presence.diff_joins(diff, topic)
-                      |> list.first
-                      |> result.try(fn(entry) {
-                        dict.get(
-                          state.targets,
-                          target_key(entry.session_id, topic),
-                        )
-                      })
-                  }
-                  case target {
-                    Ok(target) -> {
-                      // Queue behind this joiner's snapshot before broadcasting.
-                      let _ =
-                        channel.notify(
-                          target.sender,
-                          PresenceDiffBroadcast(presence_wire.encode_diff(
-                            diff,
-                            topic,
-                          )),
-                        )
-                      Nil
-                    }
-                    Error(Nil) -> {
-                      let _ =
-                        beryl.broadcast_presence_diff(sockets, topic, diff)
-                      Nil
-                    }
-                  }
-                })
-            }
-            actor.continue(state)
+          let id = state.next_id + 1
+          let monitor = process.monitor(owner)
+          process.send(reply, id)
+          actor.continue(
+            RegistrationState(
+              ..state,
+              next_id: id,
+              targets: dict.insert(
+                state.targets,
+                key,
+                Target(id, sender, monitor),
+              ),
+              monitors: dict.insert(state.monitors, monitor, #(key, id)),
+            ),
+          )
+        }
+        UnregisterTarget(socket_id, topic, id) -> {
+          actor.continue(remove_target(state, target_key(socket_id, topic), id))
+        }
+        TargetDown(down) -> {
+          let monitor = case down {
+            process.ProcessDown(monitor:, ..)
+            | process.PortDown(monitor:, ..) -> monitor
+          }
+          case dict.get(state.monitors, monitor) {
+            Ok(#(key, id)) -> actor.continue(remove_target(state, key, id))
+            Error(Nil) -> actor.continue(state)
           }
         }
-      })
-      |> actor.start
-    }),
-  )
-  Ok(Registration(started.data))
+        GetTarget(socket_id, topic, reply) -> {
+          let sender =
+            dict.get(state.targets, target_key(socket_id, topic))
+            |> result.map(fn(target) { target.sender })
+
+          process.send(reply, sender)
+          actor.continue(state)
+        }
+        BroadcastPresence(diff) -> {
+          case state.sockets {
+            None -> Nil
+            Some(sockets) ->
+              presence.diff_topics(diff)
+              |> list.each(fn(topic) {
+                let target = case presence.diff_scope(diff) {
+                  presence.LocalNode -> Error(Nil)
+                  presence.Cluster ->
+                    presence.diff_joins(diff, topic)
+                    |> list.first
+                    |> result.try(fn(entry) {
+                      dict.get(
+                        state.targets,
+                        target_key(entry.session_id, topic),
+                      )
+                    })
+                }
+                case target {
+                  Ok(target) -> {
+                    // Queue behind this joiner's snapshot before broadcasting.
+                    case
+                      channel.notify(
+                        target.sender,
+                        PresenceDiffBroadcast(presence_wire.encode_diff(
+                          diff,
+                          topic,
+                        )),
+                      )
+                    {
+                      Ok(Nil) -> Nil
+                      Error(_) -> {
+                        let _ =
+                          beryl.broadcast_presence_diff(sockets, topic, diff)
+                        Nil
+                      }
+                    }
+                  }
+                  Error(Nil) -> {
+                    let _ = beryl.broadcast_presence_diff(sockets, topic, diff)
+                    Nil
+                  }
+                }
+              })
+          }
+          actor.continue(state)
+        }
+        BroadcastDeparture(topic, client_id, op) -> {
+          case state.sockets {
+            None -> Nil
+            Some(sockets) -> {
+              case op {
+                None -> Nil
+                Some(op) -> {
+                  let _ =
+                    beryl.broadcast(
+                      sockets,
+                      topic,
+                      events.op,
+                      json.preprocessed_array([
+                        session.stored_message_to_json(op),
+                      ]),
+                    )
+                  Nil
+                }
+              }
+              let _ =
+                beryl.broadcast(
+                  sockets,
+                  topic,
+                  events.signal,
+                  presence_leave(client_id),
+                )
+              Nil
+            }
+          }
+          actor.continue(state)
+        }
+      }
+    })
+    |> actor.named(name)
+    |> actor.start
+  })
+}
+
+fn remove_target(
+  state: RegistrationState,
+  key: String,
+  id: Int,
+) -> RegistrationState {
+  case dict.get(state.targets, key) {
+    Ok(target) if target.id == id -> {
+      process.demonitor_process(target.monitor)
+      RegistrationState(
+        ..state,
+        targets: dict.delete(state.targets, key),
+        monitors: dict.delete(state.monitors, target.monitor),
+      )
+    }
+    Ok(_) | Error(_) -> state
+  }
 }
 
 /// Attach the Beryl runtime after `channel.child_spec` constructs it.
 pub fn stop_registration(registration: Registration) -> Nil {
-  let Registration(subject) = registration
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
   process.send(subject, StopRegistration)
 }
 
 pub fn set_sockets(registration: Registration, sockets: beryl.Sockets) -> Nil {
-  let Registration(subject) = registration
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
   process.send(subject, SetSockets(sockets))
 }
 
@@ -230,7 +333,8 @@ pub fn broadcast_presence_diff(
   registration: Registration,
   diff: presence.Diff,
 ) -> Nil {
-  let Registration(subject) = registration
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
   process.send(subject, BroadcastPresence(diff))
 }
 
@@ -239,11 +343,14 @@ fn register_target(
   socket_id: String,
   topic: String,
   sender: channel.Sender(DocumentInfo),
-) -> Int {
-  let Registration(subject) = registration
-  process.call(subject, 1000, fn(reply) {
-    RegisterTarget(socket_id, topic, sender, reply)
+) -> Result(Int, Nil) {
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
+  let owner = process.self()
+  safe_call.call(subject, 1000, fn(reply) {
+    RegisterTarget(socket_id, topic, sender, owner, reply)
   })
+  |> result.replace_error(Nil)
 }
 
 fn unregister_target(
@@ -252,7 +359,8 @@ fn unregister_target(
   topic: String,
   id: Int,
 ) -> Nil {
-  let Registration(subject) = registration
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
   process.send(subject, UnregisterTarget(socket_id, topic, id))
 }
 
@@ -261,8 +369,11 @@ fn target(
   socket_id: String,
   topic: String,
 ) -> Result(channel.Sender(DocumentInfo), Nil) {
-  let Registration(subject) = registration
-  process.call(subject, 1000, fn(reply) { GetTarget(socket_id, topic, reply) })
+  let Registration(name) = registration
+  let subject = process.named_subject(name)
+  safe_call.call(subject, 1000, fn(reply) { GetTarget(socket_id, topic, reply) })
+  |> result.replace_error(Nil)
+  |> result.flatten
 }
 
 fn target_key(socket_id: String, topic: String) -> String {
@@ -276,24 +387,41 @@ pub fn new(
   max_frame_bytes: Int,
 ) -> channel.Handler {
   channel.handler("document:*:*", fn(context) {
-    case
-      join(
-        document_session,
-        context.topic,
-        context.payload,
+    let prepared =
+      register_target(
+        registration,
         context.socket_id,
-        max_frame_bytes,
+        context.topic,
+        context.self,
       )
-    {
-      Error(error) -> join_error(error)
-      Ok(PreparedJoin(reply, assigns, actions)) -> {
-        let target_id =
-          register_target(
+      |> result.replace_error(storage_connect_error())
+      |> result.try(fn(target_id) {
+        case
+          join(
+            document_session,
             registration,
-            context.socket_id,
+            presence,
             context.topic,
-            context.self,
+            context.payload,
+            context.socket_id,
+            max_frame_bytes,
           )
+        {
+          Error(error) -> {
+            unregister_target(
+              registration,
+              context.socket_id,
+              context.topic,
+              target_id,
+            )
+            Error(error)
+          }
+          Ok(prepared) -> Ok(#(target_id, prepared))
+        }
+      })
+    case prepared {
+      Error(error) -> join_error(error)
+      Ok(#(target_id, PreparedJoin(reply, assigns, actions))) -> {
         let accepted =
           channel.accept(ChannelState(assigns, target_id))
           |> channel.on_message(fn(state, message) {
@@ -382,6 +510,8 @@ type Connected {
 /// joins first and connects in a second phase.
 fn join(
   document_session: Session,
+  registration: Registration,
+  presence: Subject(presence_worker.Message),
   topic: String,
   payload: Dynamic,
   client_id: String,
@@ -389,7 +519,15 @@ fn join(
 ) -> Result(PreparedJoin, ConnectError) {
   case is_connect_payload(payload) {
     True ->
-      connect_core(document_session, topic, payload, client_id, max_frame_bytes)
+      connect_core(
+        document_session,
+        registration,
+        presence,
+        topic,
+        payload,
+        client_id,
+        max_frame_bytes,
+      )
       |> result.map(fn(result) {
         let Connected(response, assigns, actions) = result
         PreparedJoin(Some(response), assigns, actions)
@@ -441,6 +579,8 @@ fn connect_error_to_json(error: ConnectError) -> json.Json {
 /// response. Shared by the Socket.IO join and the Phoenix `connect_document`.
 fn connect_core(
   document_session: Session,
+  registration: Registration,
+  presence: Subject(presence_worker.Message),
   topic: String,
   payload: Dynamic,
   client_id: String,
@@ -468,7 +608,7 @@ fn connect_core(
           membership,
         )
       <- result.try(
-        session.connect(
+        session.connect_owned(
           document_session,
           topic,
           client_id,
@@ -476,6 +616,14 @@ fn connect_core(
           json.to_string(client),
           client_join_data(client_id, client),
           now_seconds() * 1000,
+          fn() { presence_worker.cleanup(presence, client_id) },
+          fn(op) {
+            let Registration(name) = registration
+            process.send(
+              process.named_subject(name),
+              BroadcastDeparture(topic, client_id, op),
+            )
+          },
         )
         |> result.replace_error(storage_connect_error()),
       )
@@ -991,6 +1139,8 @@ fn handle_in(
     e, False if e == events.connect_document ->
       connect_phase_two(
         document_session,
+        registration,
+        presence,
         payload,
         socket_id,
         assigns,
@@ -1115,6 +1265,8 @@ fn handle_in(
 /// driver listens for a pushed result rather than a reply.
 fn connect_phase_two(
   document_session: Session,
+  registration: Registration,
+  presence: Subject(presence_worker.Message),
   payload: Dynamic,
   socket_id: String,
   assigns: DocumentAssigns,
@@ -1123,6 +1275,8 @@ fn connect_phase_two(
   case
     connect_core(
       document_session,
+      registration,
+      presence,
       assigns.topic,
       payload,
       socket_id,
@@ -1809,31 +1963,46 @@ fn relay_signal(
   }
   let message = json.object(message_fields)
 
-  let recipients = case targeted(signal) {
-    False -> session.clients(document_session, assigns.topic)
-    True ->
-      case signal.target_client_id {
-        Some(target) if target == assigns.client_id -> [target]
-        Some(_) | None ->
-          session_logic.determine_signal_recipients(
-            assigns.client_id,
-            signal.targeted_clients,
-            signal.ignored_clients,
-            signal.target_client_id,
-            session.clients(document_session, assigns.topic),
-          )
-      }
-  }
-  recipients
-  |> list.each(fn(recipient) {
-    case target(registration, recipient, assigns.topic) {
-      Ok(sender) -> {
-        let _ = channel.notify(sender, SignalPush(message))
-        Nil
-      }
-      Error(Nil) -> Nil
+  case session.clients(document_session, assigns.topic) {
+    Error(Nil) -> {
+      let _ =
+        push_event(
+          registration,
+          assigns.client_id,
+          assigns.topic,
+          "error",
+          json.object([#("message", json.string("Session unavailable"))]),
+        )
+      Nil
     }
-  })
+    Ok(clients) -> {
+      let recipients = case targeted(signal) {
+        False -> clients
+        True ->
+          case signal.target_client_id {
+            Some(target) if target == assigns.client_id -> [target]
+            Some(_) | None ->
+              session_logic.determine_signal_recipients(
+                assigns.client_id,
+                signal.targeted_clients,
+                signal.ignored_clients,
+                signal.target_client_id,
+                clients,
+              )
+          }
+      }
+      recipients
+      |> list.each(fn(recipient) {
+        case target(registration, recipient, assigns.topic) {
+          Ok(sender) -> {
+            let _ = channel.notify(sender, SignalPush(message))
+            Nil
+          }
+          Error(Nil) -> Nil
+        }
+      })
+    }
+  }
 }
 
 /// Whether a signal names recipients at all. `determine_signal_recipients`

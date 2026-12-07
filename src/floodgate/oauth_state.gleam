@@ -14,9 +14,11 @@
 //// on every new login attempt instead.
 
 import floodgate/oauth_state_logic as logic
+import floodgate/safe_call
 import gleam/erlang/process.{type Subject}
 import gleam/otp/actor
 import gleam/otp/supervision
+import gleam/result
 
 pub type Message {
   Store(state: String, code_verifier: String, now: Int, ttl_seconds: Int)
@@ -63,7 +65,9 @@ pub fn validate_and_consume(
   state: String,
   now: Int,
 ) -> Result(String, Nil) {
-  process.call(subject, 1000, fn(reply) { Validate(state:, now:, reply:) })
+  safe_call.call(subject, 1000, fn(reply) { Validate(state:, now:, reply:) })
+  |> result.replace_error(Nil)
+  |> result.flatten
 }
 
 fn handle(
