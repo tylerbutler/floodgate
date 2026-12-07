@@ -86,7 +86,9 @@ tagged key space — one file, one DETS handle, one ETS mirror.
    rather than exceeding the cap or discarding the retained handle.
 
 7. **Reads never create unknown documents.** Opening a shelf table creates its
-   DETS file, so reads pass `create: False` and miss instead. The old
+   DETS file, so reads pass `create: False` and miss instead. The owner checks
+   file existence before cap eviction; a missing file or an inspection error
+   leaves the active cache unchanged. The old
    file-existence-only `has_document` rule is superseded: a file can contain
    only staged commits. Shelf reads the document marker; session existence
    also accepts stored ops or a summary pointer. A staged commit cannot cause
@@ -110,9 +112,10 @@ tagged key space — one file, one DETS handle, one ETS mirror.
   underneath. Opening is not `let assert`ed, so a bad id cannot take the node
   down.
 - **Unknown-document probes do not open files.**
-  `document_state.stored_document_exists` is reachable unauthenticated. A missing
-  file remains a miss; an existing file may need a marker read to distinguish
-  a document from staged objects. The open-file cap still applies.
+  HTTP session discovery and deltas routes authorize before calling
+  `session.exists` or reading ops. A missing file remains a miss without cap
+  eviction; an existing file may need a marker read to distinguish a document
+  from staged objects. The open-file cap still applies to existing files.
 
 ## Consequences
 
@@ -122,9 +125,17 @@ tagged key space — one file, one DETS handle, one ETS mirror.
   published first-parent chain.
 - **A document file is not a self-contained archive.** A copy also needs its
   referenced shared blobs and trees.
-- **`GET /repos/:tenant/git/blobs/:sha` authorizes before reading.** The fetch
-  used to be evaluated as part of the case subject, so an unauthenticated
-  request still did the read.
+- **HTTP routes authorize before document reads and ordinary body reads.**
+  Session discovery, deltas, and historian reads do not probe document storage
+  on an auth rejection. Document creation and git-ref PATCH do not consume
+  ordinary bodies before authorization. RestLess still reads its bounded
+  envelope first so it can verify tunneled credentials. Early document-create
+  and git-ref PATCH auth rejections close the HTTP/1.1 connection rather than
+  letting Mist parse unread body bytes as a subsequent request.
+- **Disabled token minting does not inspect tenants.** An unset mint secret
+  returns 404 before tenant-secret lookup or body consumption, for known and
+  unknown tenants. The response closes the connection because its body remains
+  unread.
 - **Cold opens read the document file into ETS.** Its ops, commits, and any
   legacy document-scoped objects remain resident until eviction. Tenant-shared
   objects have their own storage lifetime.

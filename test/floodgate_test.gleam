@@ -1,3 +1,4 @@
+import exception
 import floodgate
 import floodgate/auth
 import floodgate/document_state
@@ -8,6 +9,9 @@ import floodgate/oauth
 import floodgate/session
 import floodgate/store
 import gleam/bit_array
+import gleam/bytes_tree
+import gleam/erlang/atom
+import gleam/erlang/charlist
 import gleam/erlang/process
 import gleam/http
 import gleam/http/request
@@ -15,11 +19,15 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import gleam/time/timestamp
 import gleam/uri
 import gleeunit
 import gleeunit/should
+import glisten/socket
+import glisten/socket/options
+import glisten/tcp
 import mist
 import runtime_test_support as runtime
 import signet/claims
@@ -278,6 +286,326 @@ pub fn http_empty_body_remains_distinct_from_failed_reads_test() -> Nil {
   floodgate.decode_http_body(Ok(<<>>)) |> should.equal(Ok(""))
   floodgate.decode_http_body(Ok(<<255>>))
   |> should.equal(Error(floodgate.InvalidUtf8))
+}
+
+pub fn http_unauthorized_routes_do_not_read_documents_or_bodies_test() -> Nil {
+  let #(_, config) = http_body_context()
+  let storage =
+    store.Backend(
+      ..config.storage,
+      has_document: fn(_) { panic as "unauthorized document lookup" },
+      get_ops: fn(_) { panic as "unauthorized op read" },
+      get_summary: fn(_) { panic as "unauthorized summary read" },
+      get_ref: fn(_, _) { panic as "unauthorized ref read" },
+      put_document: fn(_) { panic as "unauthorized document write" },
+      put_ref: fn(_, _, _) { panic as "unauthorized ref write" },
+    )
+  let document_session = session.start_with_backend(storage) |> should.be_ok
+  let config = floodgate.AuthConfig(..config, storage:)
+  list.each(
+    [
+      #(http.Post, "/documents/http-body"),
+      #(http.Get, "/documents/http-body/session/doc"),
+      #(http.Get, "/documents/http-body/doc/deltas"),
+      #(http.Get, "/deltas/http-body/doc"),
+      #(http.Patch, "/repos/http-body/git/refs/heads/generic"),
+    ],
+    fn(route) {
+      list.each([None, Some("Bearer invalid")], fn(authorization) {
+        let req =
+          body_request(route.0, route.1, Ok(""))
+          |> request.set_body(fn() { panic as "unauthorized body read" })
+        let req = case authorization {
+          None -> req
+          Some(header) -> request.set_header(req, "authorization", header)
+        }
+        floodgate.rest(document_session, config, "http://localhost", req).status
+        |> should.equal(401)
+      })
+    },
+  )
+  session.cached_documents(document_session) |> should.equal(0)
+}
+
+pub fn http_authenticated_reads_preserve_results_and_storage_errors_test() -> Nil {
+  let #(_, config) = http_body_context()
+  list.each(
+    [
+      "/documents/http-body/session/doc",
+      "/documents/http-body/doc/deltas",
+      "/deltas/http-body/doc",
+    ],
+    fn(path) {
+      list.each(
+        [#(Ok(True), 200), #(Ok(False), 404), #(Error(Nil), 503)],
+        fn(outcome) {
+          let reads = process.new_subject()
+          let storage =
+            store.Backend(
+              ..config.storage,
+              has_document: fn(_) {
+                process.send(reads, "exists")
+                outcome.0
+              },
+              get_ops: fn(_) {
+                process.send(reads, "ops")
+                Ok([])
+              },
+              get_summary: fn(_) { Error(store.NotFound) },
+            )
+          let document_session =
+            session.start_with_backend(storage) |> should.be_ok
+          let config = floodgate.AuthConfig(..config, storage:)
+          let req =
+            body_request(http.Get, path, Ok(""))
+            |> request.set_header("authorization", http_authorization("doc"))
+            |> request.set_body(fn() { panic as "GET body read" })
+          floodgate.rest(document_session, config, "http://localhost", req).status
+          |> should.equal(outcome.1)
+          process.receive(reads, 0) |> should.equal(Ok("exists"))
+          case outcome.0, path {
+            Ok(False), _
+            | Ok(True), "/documents/http-body/doc/deltas"
+            | Ok(True), "/deltas/http-body/doc"
+            -> process.receive(reads, 0) |> should.equal(Ok("ops"))
+            _, _ -> Nil
+          }
+          process.receive(reads, 0) |> should.equal(Error(Nil))
+        },
+      )
+    },
+  )
+}
+
+pub fn http_disabled_mint_does_not_lookup_tenants_or_read_bodies_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  let config = floodgate.AuthConfig(..config, token_mint_secret: None)
+  list.each(["http-body", "unknown-tenant"], fn(tenant) {
+    let req =
+      body_request(
+        http.Post,
+        "/api/tenants/" <> tenant <> "/token-mint",
+        Ok(""),
+      )
+      |> request.set_header("authorization", "Bearer http-mint-key")
+      |> request.set_body(fn() { panic as "disabled mint body read" })
+    floodgate.rest(document_session, config, "http://localhost", req).status
+    |> should.equal(404)
+    let storage =
+      store.Backend(..config.storage, get_tenant_secrets: fn(_) {
+        panic as "disabled mint tenant lookup"
+      })
+    floodgate.rest(
+      document_session,
+      floodgate.AuthConfig(..config, storage:),
+      "http://localhost",
+      req,
+    ).status
+    |> should.equal(404)
+  })
+}
+
+/// Unread, delayed body bytes must not become another HTTP/1 request on Mist's
+/// keep-alive connection after an auth-first response.
+pub fn http_early_rejections_close_before_delayed_body_test() -> Nil {
+  let ready = process.new_subject()
+  // Give the existing context's memory actor and session tree an isolated
+  // lifetime owner; its shutdown also releases them on assertion failures.
+  let context_owner =
+    process.spawn(fn() {
+      process.send(ready, http_body_context())
+      process.receive_forever(process.new_subject())
+    })
+  use <- exception.defer(fn() { stop_http_test_process(context_owner) })
+  let #(document_session, config) = process.receive(ready, 1000) |> should.be_ok
+  let config = floodgate.AuthConfig(..config, token_mint_secret: None)
+  let dispatches = process.new_subject()
+  let listening = process.new_subject()
+  let listener =
+    mist.new(fn(req) {
+      process.send(dispatches, req.path)
+      let body = fn() {
+        mist.read_body(req, 4_000_000)
+        |> result.map(fn(read) { read.body })
+        |> floodgate.decode_http_body
+      }
+      floodgate.rest(
+        document_session,
+        config,
+        "http://localhost",
+        request.set_body(req, body),
+      )
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.after_start(fn(port, _, _) { process.send(listening, port) })
+    |> mist.start
+    |> should.be_ok
+  use <- exception.defer(fn() { stop_http_test_process(listener.pid) })
+  let port = process.receive(listening, 1000) |> should.be_ok
+  list.each(
+    [
+      #("POST", "/documents/http-body", 401),
+      #("PATCH", "/repos/http-body/git/refs/heads/generic", 401),
+      #("POST", "/api/tenants/http-body/token-mint", 404),
+    ],
+    fn(route) {
+      let peer =
+        connect_http_test_peer(
+          charlist.from_string("127.0.0.1"),
+          port,
+          options.to_erl_options([
+            options.Mode(options.Binary),
+            options.ActiveMode(options.Passive),
+            options.SendTimeout(1000),
+            options.SendTimeoutClose(True),
+          ]),
+          1000,
+        )
+        |> should.be_ok
+      use <- exception.defer(fn() { tcp.close(peer) |> should.be_ok })
+      let delayed_body = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      let headers =
+        route.0
+        <> " "
+        <> route.1
+        <> " HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+        <> int.to_string(
+          bit_array.byte_size(bit_array.from_string(delayed_body)),
+        )
+        <> "\r\n\r\n"
+      tcp.send(peer, bytes_tree.from_string(headers)) |> should.be_ok
+      let early = receive_http_test_headers(peer, "", 16)
+      string.starts_with(early, "HTTP/1.1 " <> int.to_string(route.2) <> " ")
+      |> should.be_true
+      let assert [response_headers, ..] = string.split(early, "\r\n\r\n")
+      string.contains(
+        "\r\n" <> string.lowercase(response_headers) <> "\r\n",
+        "\r\nconnection: close\r\n",
+      )
+      |> should.be_true
+      process.receive(dispatches, 1000) |> should.equal(Ok(route.1))
+      // A successful send can race with FIN; neither it nor the header proves
+      // closure. Require EOF below, never treat a receive timeout as success.
+      case tcp.send(peer, bytes_tree.from_string(delayed_body)) {
+        Ok(Nil) | Error(socket.Closed) | Error(socket.Econnreset) -> Nil
+        other -> other |> should.equal(Ok(Nil))
+      }
+      receive_http_test_eof(peer, 16)
+      process.receive(dispatches, 100) |> should.equal(Error(Nil))
+    },
+  )
+}
+
+fn receive_http_test_headers(
+  peer: socket.Socket,
+  received: String,
+  remaining: Int,
+) -> String {
+  case string.contains(received, "\r\n\r\n") {
+    True -> received
+    False -> {
+      { remaining > 0 } |> should.be_true
+      let bytes = tcp.receive_timeout(peer, 0, 1000) |> should.be_ok
+      let chunk = bit_array.to_string(bytes) |> should.be_ok
+      receive_http_test_headers(peer, received <> chunk, remaining - 1)
+    }
+  }
+}
+
+fn receive_http_test_eof(peer: socket.Socket, remaining: Int) -> Nil {
+  { remaining > 0 } |> should.be_true
+  case tcp.receive_timeout(peer, 0, 1000) {
+    // The early response body can arrive separately from its headers.
+    Ok(_) -> receive_http_test_eof(peer, remaining - 1)
+    outcome -> outcome |> should.equal(Error(socket.Closed))
+  }
+}
+
+fn stop_http_test_process(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  process.send_abnormal_exit(pid, atom.create("shutdown"))
+  runtime.await(fn() { !process.is_alive(pid) }, 300)
+}
+
+// glisten 9.0.1 supplies typed send/receive/close, but no client connect.
+// Use its opaque socket and converted options, not Gleam constructor tuples.
+// Fixed valid loopback input: OTP's {ok, Socket}/{error, inet:posix() | timeout}
+// match Result and SocketReason; invalid arguments remain process failures.
+@external(erlang, "gen_tcp", "connect")
+fn connect_http_test_peer(
+  address: charlist.Charlist,
+  port: Int,
+  options: List(options.ErlangTcpOption),
+  timeout: Int,
+) -> Result(socket.Socket, socket.SocketReason)
+
+pub fn http_enabled_mint_preserves_auth_and_storage_results_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  list.each(
+    [
+      #("http-body", "Bearer http-mint-key", 200),
+      #("unknown-tenant", "Bearer http-mint-key", 401),
+      #("http-body", "Bearer wrong-mint-key", 401),
+    ],
+    fn(test_case) {
+      let req =
+        body_request(
+          http.Post,
+          "/api/tenants/" <> test_case.0 <> "/token-mint",
+          Ok("{\"documentId\":\"doc\"}"),
+        )
+        |> request.set_header("authorization", test_case.1)
+      let req = case test_case.2 {
+        200 -> req
+        _ -> request.set_body(req, fn() { panic as "rejected mint body read" })
+      }
+      floodgate.rest(document_session, config, "http://localhost", req).status
+      |> should.equal(test_case.2)
+    },
+  )
+  let storage =
+    store.Backend(..config.storage, get_tenant_secrets: fn(_) {
+      Error(store.Unavailable)
+    })
+  let req =
+    body_request(http.Post, "/api/tenants/http-body/token-mint", Ok(""))
+    |> request.set_header("authorization", "Bearer http-mint-key")
+    |> request.set_body(fn() { panic as "unavailable mint body read" })
+  floodgate.rest(
+    document_session,
+    floodgate.AuthConfig(..config, storage:),
+    "http://localhost",
+    req,
+  ).status
+  |> should.equal(503)
+}
+
+pub fn http_authenticated_ref_patch_preserves_writes_and_errors_test() -> Nil {
+  let #(document_session, config) = http_body_context()
+  let assert Ok(True) =
+    store.create_ref(config.storage, "http-body", "refs/tags/generic", "before")
+  let req =
+    body_request(
+      http.Patch,
+      "/repos/http-body/git/refs/tags/generic",
+      Ok("{\"sha\":\"after\"}"),
+    )
+    |> request.set_header("authorization", http_authorization("doc"))
+  floodgate.rest(document_session, config, "http://localhost", req).status
+  |> should.equal(200)
+  store.get_ref(config.storage, "http-body", "refs/tags/generic")
+  |> should.equal(Ok("after"))
+  let storage =
+    store.Backend(..config.storage, put_ref: fn(_, _, _) { Error(Nil) })
+  let document_session = session.start_with_backend(storage) |> should.be_ok
+  floodgate.rest(
+    document_session,
+    floodgate.AuthConfig(..config, storage:),
+    "http://localhost",
+    req,
+  ).status
+  |> should.equal(503)
 }
 
 fn body_request(

@@ -307,22 +307,29 @@ fn acquire(
       #(state, Ok(table))
     }
     Error(Nil) -> {
-      let #(state, room) = enforce_max_open(state)
-      let opened = {
-        use Nil <- result.try(room)
-        open_table(state.document_store.data_directory, topic, create)
-      }
-      case opened {
+      case
+        check_document_file(state.document_store.data_directory, topic, create)
+      {
         Error(error) -> #(state, Error(error))
-        Ok(table) -> {
-          document_registry.insert(state.document_store.registry, topic, #(
-            table,
-            now_ms(),
-          ))
-          #(
-            OwnerState(..state, open: dict.insert(state.open, topic, table)),
-            Ok(table),
-          )
+        Ok(Nil) -> {
+          let #(state, room) = enforce_max_open(state)
+          let opened = {
+            use Nil <- result.try(room)
+            open_table(state.document_store.data_directory, topic)
+          }
+          case opened {
+            Error(error) -> #(state, Error(error))
+            Ok(table) -> {
+              document_registry.insert(state.document_store.registry, topic, #(
+                table,
+                now_ms(),
+              ))
+              #(
+                OwnerState(..state, open: dict.insert(state.open, topic, table)),
+                Ok(table),
+              )
+            }
+          }
         }
       }
     }
@@ -483,13 +490,13 @@ fn read_attempt(
   }
 }
 
-fn open_table(
+fn check_document_file(
   data_directory: String,
   topic: String,
   create: Bool,
-) -> Result(Table, shelf.ShelfError) {
+) -> Result(Nil, shelf.ShelfError) {
   let #(directory, file) = document_path(topic)
-  use Nil <- result.try(case create {
+  case create {
     True -> Ok(Nil)
     False -> {
       use exists <- result.try(
@@ -501,7 +508,14 @@ fn open_table(
         False -> Error(shelf.NotFound)
       }
     }
-  })
+  }
+}
+
+fn open_table(
+  data_directory: String,
+  topic: String,
+) -> Result(Table, shelf.ShelfError) {
+  let #(directory, file) = document_path(topic)
   use Nil <- result.try(
     ensure_directory(data_directory <> "/" <> directory)
     |> result.map_error(shelf.FileError),
