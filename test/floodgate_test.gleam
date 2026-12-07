@@ -898,11 +898,12 @@ pub fn session_create_marks_document_existing_without_audience_client_test() -> 
   }
   { session.create(document_session, "document:t:created") |> should.be_ok }
   |> should.be_false
-  session.clients(document_session, "document:t:created") |> should.equal([])
+  session.clients(document_session, "document:t:created")
+  |> should.equal(Ok([]))
   { session.join(document_session, "document:t:created", "c1") |> should.be_ok }
   |> should.be_true
   session.clients(document_session, "document:t:created")
-  |> should.equal(["c1"])
+  |> should.equal(Ok(["c1"]))
 }
 
 pub fn supervised_session_restarts_and_rehydrates_test() -> Nil {
@@ -1005,7 +1006,7 @@ pub fn document_crash_closes_unmatched_durable_joins_test() -> Nil {
     #(2, join_c2),
     ..list.append(recovery, [join_c3])
   ])
-  session.clients(document_session, topic) |> should.equal(["c3"])
+  session.clients(document_session, topic) |> should.equal(Ok(["c3"]))
   { session.since(document_session, topic, 0) |> should.be_ok }
   |> should.equal(initial_ops)
 
@@ -1078,7 +1079,7 @@ pub fn read_connect_repairs_unmatched_durable_joins_test() -> Nil {
   }
   leave_writer |> string.contains("\\\"writer\\\"") |> should.be_true
   initial_ops |> should.equal([#(1, join_writer), #(2, leave_writer)])
-  session.clients(document_session, topic) |> should.equal(["reader"])
+  session.clients(document_session, topic) |> should.equal(Ok(["reader"]))
 }
 
 /// The published head lives only in the document's summary pointer. Reads
@@ -1402,9 +1403,10 @@ pub fn session_leave_removes_client_test() -> Nil {
     session.start() |> should.be_ok
   }
   { session.join(document_session, "document:t:leave", "c1") |> should.be_ok }
-  session.clients(document_session, "document:t:leave") |> should.equal(["c1"])
+  session.clients(document_session, "document:t:leave")
+  |> should.equal(Ok(["c1"]))
   session.leave(document_session, "document:t:leave", "c1")
-  session.clients(document_session, "document:t:leave") |> should.equal([])
+  session.clients(document_session, "document:t:leave") |> should.equal(Ok([]))
 }
 
 pub fn read_presence_does_not_pin_write_minimum_sequence_number_test() -> Nil {
@@ -1423,6 +1425,7 @@ pub fn read_presence_does_not_pin_write_minimum_sequence_number_test() -> Nil {
   |> should.be_true
   let roster =
     session.roster(document_session, topic)
+    |> should.be_ok
     |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
   let assert [#("reader", reader), #("writer", writer)] = roster
   reader |> string.contains("\"mode\":\"read\"") |> should.be_true
@@ -1541,7 +1544,7 @@ pub fn reconnect_starts_from_current_sequence_checkpoint_test() -> Nil {
     |> should.be_ok
   }
   session.leave(document_session, topic, "c1")
-  session.clients(document_session, topic) |> should.equal([])
+  session.clients(document_session, topic) |> should.equal(Ok([]))
 
   { session.join(document_session, topic, "c2") |> should.be_ok }
   let assert session.Assigned(2, 1) = {
@@ -1861,14 +1864,14 @@ pub fn document_crash_does_not_disturb_other_documents_test() -> Nil {
   process.sleep(50)
 
   // The bystander kept its in-memory roster — it was never touched.
-  session.clients(document_session, bystander) |> should.equal(["c2"])
+  session.clients(document_session, bystander) |> should.equal(Ok(["c2"]))
 
   // The victim rehydrates from storage on next touch: numbering survives, the
   // roster does not. That is the documented restart contract, now scoped to one
   // document rather than all of them.
   { session.sequence_number(document_session, victim) |> should.be_ok }
   |> should.equal(victim_sequence_number)
-  session.clients(document_session, victim) |> should.equal([])
+  session.clients(document_session, victim) |> should.equal(Ok([]))
 }
 
 /// The failure mode the ETS registry introduces: a row can outlive its actor for
@@ -1921,9 +1924,9 @@ pub fn reading_an_unknown_document_starts_no_actor_test() -> Nil {
   }
   |> should.be_false
   session.clients(document_session, "document:t:never-created")
-  |> should.equal([])
+  |> should.equal(Ok([]))
   session.roster(document_session, "document:t:never-created")
-  |> should.equal([])
+  |> should.equal(Ok([]))
   {
     session.sequence_number(document_session, "document:t:never-created")
     |> should.be_ok
@@ -1941,7 +1944,7 @@ pub fn reading_an_unknown_document_starts_no_actor_test() -> Nil {
 }
 
 /// The registry's ETS table belongs to the owner, so it dies with it. That is
-/// what the `RestForOne` pairing is for: restarting the factory after the owner
+/// what the `OneForAll` pairing is for: restarting the factory with the owner
 /// takes every now-unreachable document actor down, rather than leaving them
 /// holding state nothing can find. The ordering is positional and easy to break
 /// silently, so pin it.

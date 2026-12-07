@@ -7,9 +7,11 @@
 //// must be too (without it every session in the roster collapses to `""`).
 
 import beryl
+import beryl/channel
 import beryl/presence
 import beryl/socket
 import beryl/transport
+import beryl/wire
 import beryl/wire/codec
 import dewdrop/server
 import floodgate
@@ -17,6 +19,8 @@ import floodgate/auth
 import floodgate/document_channel
 import floodgate/memory_store
 import floodgate/presence_worker
+import floodgate/session
+import floodgate/store
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
@@ -24,8 +28,10 @@ import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/static_supervisor
 import gleam/string
 import gleeunit/should
+import runtime_test_support as runtime
 
 const secret = "presence-test-secret"
 
@@ -465,6 +471,278 @@ pub fn disconnect_removes_presence_for_the_survivors_test() -> Nil {
   side(diff, "joins") |> should.equal([])
   let assert [#("alice", [meta])] = side(diff, "leaves")
   meta |> string.contains("\"client_id\":\"s-dc-1\"") |> should.be_true
+}
+
+pub fn killed_channel_removes_membership_presence_and_minimum_pin_test() -> Nil {
+  killed_channel_cleanup(False)
+}
+
+pub fn killed_writer_cleanup_survives_a_failed_leave_write_test() -> Nil {
+  killed_channel_cleanup(True)
+}
+
+fn killed_channel_cleanup(fail_leave: Bool) -> Nil {
+  let document_id = "presence-killed-channel"
+  let backend = memory_store.new() |> should.be_ok
+  let backend = case fail_leave {
+    False -> backend
+    True ->
+      store.Backend(..backend, put_op: fn(topic, sequence_number, body) {
+        case string.contains(body, "\"type\":\"leave\"") {
+          True -> Error(Nil)
+          False -> backend.put_op(topic, sequence_number, body)
+        }
+      })
+  }
+  let #(channels, document_session) =
+    floodgate.start_with_backend(tenant, secret, backend) |> should.be_ok
+  let topic = store.topic(tenant, document_id)
+  let leaving = attach(channels, "killed-channel")
+  let survivor = attach(channels, "surviving-channel")
+  connect(
+    channels,
+    document_id,
+    token_for(document_id, "alice"),
+    "killed-channel",
+  )
+  let _ = next(leaving, "connect_document_success")
+  let document_pid =
+    session.document_owner(document_session, topic) |> should.be_ok
+  let assert [channel_pid] =
+    runtime.monitored_processes(document_pid) |> should.be_ok
+  connect(
+    channels,
+    document_id,
+    token_for(document_id, "bob"),
+    "surviving-channel",
+  )
+  let _ = next(survivor, "connect_document_success")
+  join_presence(channels, document_id, "killed-channel", "{}")
+  join_presence(channels, document_id, "surviving-channel", "{}")
+  drain(leaving)
+  drain(survivor)
+
+  process.kill(channel_pid)
+  runtime.await(
+    fn() {
+      session.clients(document_session, topic)
+      == case fail_leave {
+        True -> Ok([])
+        False -> Ok(["surviving-channel"])
+      }
+    },
+    100,
+  )
+  let diff = payload_of(next(survivor, "presence_diff"))
+  let assert [#("alice", [_])] = side(diff, "leaves")
+  let ops = session.since(document_session, topic, 0) |> should.be_ok
+  case fail_leave {
+    True -> {
+      list.length(ops) |> should.equal(2)
+      session.sequence_number(document_session, topic) |> should.equal(Ok(2))
+    }
+    False -> {
+      list.length(ops) |> should.equal(3)
+      let assert Ok(#(3, leave)) = list.last(ops)
+      leave |> string.contains("\"type\":\"leave\"") |> should.be_true
+      session.submit(document_session, topic, "surviving-channel", 1, 3, "{}")
+      |> should.equal(Ok(session.Assigned(4, 3)))
+    }
+  }
+  transport.socket_disconnected(channels, "killed-channel")
+  session.sequence_number(document_session, topic)
+  |> should.equal(
+    Ok(case fail_leave {
+      True -> 2
+      False -> 4
+    }),
+  )
+}
+
+pub fn registration_and_presence_worker_restart_close_old_channels_test() -> Nil {
+  list.each(
+    ["floodgate_registration", "floodgate_presence_worker", "beryl_presence"],
+    fn(prefix) {
+      let before = runtime.named_processes(prefix)
+      let backend = memory_store.new() |> should.be_ok
+      let #(channels, document_session) =
+        floodgate.start_with_backend(tenant, secret, backend) |> should.be_ok
+      let document_id = prefix <> "-restart"
+      let topic = store.topic(tenant, document_id)
+      let sent = attach(channels, "before-restart")
+      connect(
+        channels,
+        document_id,
+        token_for(document_id, "alice"),
+        "before-restart",
+      )
+      let _ = next(sent, "connect_document_success")
+      join_presence(channels, document_id, "before-restart", "{}")
+      drain(sent)
+      let old_document =
+        session.document_owner(document_session, topic) |> should.be_ok
+      let old_runtime = transport.runtime_pid(channels) |> should.be_ok
+      let assert [worker] =
+        runtime.named_processes(prefix)
+        |> list.filter(fn(pid) { !list.contains(before, pid) })
+      process.kill(worker)
+      runtime.await(fn() { !process.is_alive(old_document) }, 100)
+      runtime.await(
+        fn() {
+          list.length(
+            runtime.named_processes(prefix)
+            |> list.filter(fn(pid) {
+              !list.contains(before, pid) && pid != worker
+            }),
+          )
+          == 1
+          && session.clients(document_session, topic) == Ok([])
+        },
+        100,
+      )
+      runtime.await(
+        fn() {
+          case transport.runtime_pid(channels) {
+            Ok(pid) -> pid != old_runtime
+            Error(_) -> False
+          }
+        },
+        100,
+      )
+      let after = attach(channels, "after-restart")
+      connect(
+        channels,
+        document_id,
+        token_for(document_id, "bob"),
+        "after-restart",
+      )
+      let _ = next(after, "connect_document_success")
+      join_presence(channels, document_id, "after-restart", "{}")
+      let snapshot = payload_of(next(after, "presence_state"))
+      groups(snapshot) |> should.equal([])
+      next(after, "presence_diff")
+      |> string.contains("\"client_id\":\"after-restart\"")
+      |> should.be_true
+    },
+  )
+}
+
+pub fn leave_after_worker_state_loss_still_untracks_presence_test() -> Nil {
+  let diffs = process.new_subject()
+  let presence_handle =
+    presence.default_config("worker-leave-after-restart")
+    |> presence.with_on_diff(fn(diff) { process.send(diffs, diff) })
+    |> presence.start
+    |> should.be_ok
+  let name = presence_worker.new_name()
+  let push = fn(_, _, _, _) { Nil }
+  let started =
+    presence_worker.start_named(name, presence_handle, push) |> should.be_ok
+  let worker = presence_worker.from_name(name)
+  presence_worker.join(
+    worker,
+    "lost-tracking",
+    "document:t:d",
+    "alice",
+    json.object([]),
+  )
+  let _ = process.receive(diffs, 1000) |> should.be_ok
+  let monitor = process.monitor(started.pid)
+  process.unlink(started.pid)
+  process.kill(started.pid)
+  let _ =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+    |> should.be_ok
+  process.demonitor_process(monitor)
+  presence_worker.start_named(name, presence_handle, push) |> should.be_ok
+  presence_worker.leave(worker, "lost-tracking")
+  let leave = process.receive(diffs, 1000) |> should.be_ok
+  presence.diff_leaves(leave, "document:t:d") |> list.length |> should.equal(1)
+  presence.list(presence_handle, "document:t:d") |> should.equal(Ok([]))
+}
+
+pub fn closed_first_joiner_falls_back_to_room_presence_broadcast_test() -> Nil {
+  let document_id = "presence-closed-first-target"
+  let topic = store.topic(tenant, document_id)
+  let backend = memory_store.new() |> should.be_ok
+  store.register_tenant(backend, tenant, secret) |> should.be_ok
+  let document_session = session.start_with_backend(backend) |> should.be_ok
+  let registration = document_channel.new_registration()
+  let registrations = runtime.named_processes("floodgate_registration")
+  let #(worker, _, _) = worker_only("presence-fallback")
+  let #(channels, channel_spec) =
+    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+      document_channel.new(document_session, registration, worker, 16_777_216),
+    ])
+    |> should.be_ok
+  static_supervisor.new(static_supervisor.OneForOne)
+  |> static_supervisor.add(document_channel.registration_child_spec(
+    registration,
+    channels,
+  ))
+  |> static_supervisor.add(channel_spec)
+  |> store.start_supervisor
+  |> should.be_ok
+  let assert [registration_pid] =
+    runtime.named_processes("floodgate_registration")
+    |> list.filter(fn(pid) { !list.contains(registrations, pid) })
+  let first = attach(channels, "closed-first")
+  let survivor = attach(channels, "fallback-survivor")
+  connect(
+    channels,
+    document_id,
+    token_for(document_id, "alice"),
+    "closed-first",
+  )
+  let _ = next(first, "connect_document_success")
+  let document_pid =
+    session.document_owner(document_session, topic) |> should.be_ok
+  let assert [first_pid] =
+    runtime.monitored_processes(document_pid) |> should.be_ok
+  connect(
+    channels,
+    document_id,
+    token_for(document_id, "bob"),
+    "fallback-survivor",
+  )
+  let _ = next(survivor, "connect_document_success")
+  process.kill(first_pid)
+  runtime.await(
+    fn() {
+      session.clients(document_session, topic) == Ok(["fallback-survivor"])
+    },
+    100,
+  )
+  runtime.await(
+    fn() {
+      case runtime.monitored_processes(registration_pid) {
+        Ok(pids) -> !list.contains(pids, first_pid)
+        Error(_) -> False
+      }
+    },
+    100,
+  )
+  drain(survivor)
+  document_channel.broadcast_presence_diff(
+    registration,
+    presence.diff(
+      joins: [
+        #(topic, [
+          presence.PresenceEntry(
+            "closed-first",
+            "remote-marker",
+            json.object([#("phx_ref", json.string("remote-ref"))]),
+          ),
+        ]),
+      ],
+      leaves: [],
+    ),
+  )
+  next(survivor, "presence_diff")
+  |> string.contains("remote-marker")
+  |> should.be_true
 }
 
 /// An update queued behind a disconnect must not resurrect the presence.

@@ -153,8 +153,14 @@ pub fn start_owned(
             )
         }
       False -> {
+        let monitor = process.monitor(child)
         process.unlink(child)
         process.send_abnormal_exit(child, atom.create("shutdown"))
+        let _ =
+          process.new_selector()
+          |> process.select_specific_monitor(monitor, fn(down) { down })
+          |> process.selector_receive_forever
+        process.demonitor_process(monitor)
         case exit.pid == parent {
           True -> actor.stop()
           False ->

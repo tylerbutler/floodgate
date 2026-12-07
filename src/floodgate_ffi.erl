@@ -1,7 +1,28 @@
 -module(floodgate_ffi).
 -export([now_seconds/0, now_ms/0, getenv/2, setenv/2, secure_compare/2,
          raw_json/1, identity/1, log_summary_recovery/2,
-         send_to_subject_owner/3]).
+         send_to_subject_owner/3, recover_factory_start/1]).
+
+%% gleam_otp 1.3.0 keeps the supervisor handle and Started conversion in Gleam.
+%% Invoke its typed thunk once, returning its Result unchanged. OTP 28 uses
+%% gen_server:call(Supervisor, {start_child, [Argument]}, infinity).
+%% Recover only known call availability/shutdown/timeout exits, not errors,
+%% throws, calling_self, or unexpected exit reasons. Preserve the full exit
+%% as actor.InitExited(process.Abnormal(Dynamic)); no casts or data conversion.
+%% No resources are acquired here; gen_server owns call monitor/alias cleanup.
+%% A timeout does not prove the child was not started: never retry or replay.
+recover_factory_start(Start) ->
+  try Start()
+  catch
+    exit:{Reason, {gen_server, call, [_, {start_child, [_]}, infinity]}} = Exit
+        when Reason =:= noproc; Reason =:= timeout; Reason =:= normal;
+             Reason =:= shutdown; Reason =:= killed ->
+      {error, {init_exited, {abnormal, Exit}}};
+    exit:{{shutdown, _}, {gen_server, call, [_, {start_child, [_]}, infinity]}} = Exit ->
+      {error, {init_exited, {abnormal, Exit}}};
+    exit:{{nodedown, _}, {gen_server, call, [_, {start_child, [_]}, infinity]}} = Exit ->
+      {error, {init_exited, {abnormal, Exit}}}
+  end.
 
 log_summary_recovery(Topic, Reason) ->
   logger:warning("floodgate: summary recovery for ~ts: ~ts", [Topic, Reason]),

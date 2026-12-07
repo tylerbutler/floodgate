@@ -1,0 +1,11 @@
+package = "floodgate"
+kind = "Fixed"
+body = """
+Fix runtime lifecycle failures that could leave sockets, presence, or document
+sessions out of sync after a process restart. Storage restarts now re-seed the
+configured tenant and close dependent sockets. Document actors remove clients
+when their owning channels die, so ghost clients do not pin minimum sequence
+numbers. Presence diffs fall back to room delivery when their first target has
+closed. Actor reads return errors on failure, and runtime shutdown waits for
+owned processes to exit.
+"""

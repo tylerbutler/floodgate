@@ -43,6 +43,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import gleam/time/timestamp
@@ -224,10 +225,7 @@ pub fn start_with_backend(
     presence.default_config(presence_replica())
     |> presence_replication,
   )
-  use registration <- result.try(
-    document_channel.new_registration()
-    |> result.map_error(beryl_error.from_actor_start_error),
-  )
+  let registration = document_channel.new_registration()
   let #(presence_handle, presence_spec) =
     presence_config
     |> presence.with_on_diff(fn(diff) {
@@ -253,22 +251,14 @@ pub fn start_with_backend(
       ),
     ])
     |> result.map_error(fn(error) {
-      document_channel.stop_registration(registration)
       beryl_error.from_actor_start_error(
         actor.InitFailed(string.inspect(error)),
       )
     }),
   )
-  document_channel.set_sockets(registration, sockets)
-  case
-    static_supervisor.new(static_supervisor.OneForOne)
-    // The backend's own processes come first: the session actor's `store.open`
-    // and its lazy rehydration both call into storage, so storage has to be up
-    // before it.
-    |> store.supervise(storage)
+  let live_tree =
+    static_supervisor.new(static_supervisor.OneForAll)
     |> static_supervisor.add(presence_spec)
-    |> static_supervisor.add(beryl_spec)
-    |> static_supervisor.add(session.child_spec(session_name, storage))
     |> static_supervisor.add(
       presence_worker.child_spec(
         presence_name,
@@ -284,33 +274,35 @@ pub fn start_with_backend(
         },
       ),
     )
-    |> store.start_supervisor()
-  {
-    Ok(started) -> {
-      // Idempotent: creates the tenant if this is the first boot against
-      // `storage` (or the memory backend, which never has one yet), leaves it
-      // untouched if a previous boot (or the admin API) already registered it.
-      // See `store.ensure_startup_tenant` for why this preserves existing
-      // deployments across a persistent restart.
-      case store.ensure_startup_tenant(storage, configured_tenant, jwt_secret) {
-        Ok(Nil) -> Ok(#(sockets, document_session))
-        Error(Nil) -> {
-          document_channel.stop_registration(registration)
-          process.unlink(started.pid)
-          process.send_exit(started.pid)
-          Error(
-            beryl_error.from_actor_start_error(actor.InitFailed(
-              "Startup tenant storage is unavailable",
-            )),
-          )
-        }
-      }
-    }
-    Error(e) -> {
-      document_channel.stop_registration(registration)
-      Error(beryl_error.from_actor_start_error(e))
-    }
-  }
+    |> static_supervisor.add(session.child_spec(session_name, storage))
+    |> static_supervisor.add(beryl_spec)
+    |> static_supervisor.supervised
+  static_supervisor.new(static_supervisor.RestForOne)
+  // The backend's own processes come first: the session actor's `store.open`
+  // and its lazy rehydration both call into storage, so storage has to be up
+  // before it.
+  |> store.supervise(storage)
+  |> static_supervisor.add(
+    supervision.worker(fn() {
+      use Nil <- result.try(
+        store.ensure_startup_tenant(storage, configured_tenant, jwt_secret)
+        |> result.map_error(fn(_) {
+          actor.InitFailed("Startup tenant storage is unavailable")
+        }),
+      )
+      actor.new(Nil)
+      |> actor.on_message(fn(state, _message: Nil) { actor.continue(state) })
+      |> actor.start
+    }),
+  )
+  |> static_supervisor.add(document_channel.registration_child_spec(
+    registration,
+    sockets,
+  ))
+  |> static_supervisor.add(live_tree)
+  |> store.start_supervisor()
+  |> result.map(fn(_) { #(sockets, document_session) })
+  |> result.map_error(beryl_error.from_actor_start_error)
 }
 
 /// The replica id beryl's presence CRDT gossips under.
