@@ -1786,7 +1786,13 @@ fn oauth_begin_response(
         "OAuth is not configured",
       )
     }
-    Error(_err) -> {
+    Error(oauth.StateStoreError(_error)) ->
+      oauth_error_response(
+        503,
+        "oauth_unavailable",
+        "Authentication is temporarily unavailable, please try again",
+      )
+    Error(oauth.StateInvalid) | Error(oauth.VestibuleError(_)) -> {
       oauth_error_response(500, "oauth_error", "Failed to start authentication")
     }
   }
@@ -1832,6 +1838,12 @@ fn oauth_callback_response(
             "OAuth is not configured",
           )
         }
+        Error(oauth.StateStoreError(_error)) ->
+          oauth_error_response(
+            503,
+            "oauth_unavailable",
+            "Authentication is temporarily unavailable, please try again",
+          )
         Error(oauth.VestibuleError(error)) ->
           case vestibule_error.kind(error) {
             vestibule_error.UserInfoKind ->

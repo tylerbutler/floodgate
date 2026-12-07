@@ -1,12 +1,5 @@
-//// Pure, single-use, expiring CSRF-state bookkeeping for the OAuth begin/
-//// callback round trip.
-////
-//// Kept as plain `Dict` operations over an explicit `now`, mirroring
-//// `floodgate/session_logic`'s split from its actor: every expiry and
-//// single-use rule is tested here directly, with no actor and no real clock
-//// involved. `floodgate/oauth_state` wraps this in an actor so one entry
-//// survives between the two HTTP requests ("begin" and "callback") of a
-//// single login attempt.
+//// Bounded, single-use CSRF-state bookkeeping with an explicit clock.
+//// An ordered expiry index avoids scanning valid attempts on insertion.
 
 import gleam/dict.{type Dict}
 
@@ -16,30 +9,55 @@ pub type Entry {
   Entry(code_verifier: String, expires_at: Int)
 }
 
-pub type StateTable =
-  Dict(String, Entry)
+pub const maximum_states = 10_000
+
+pub const expiry_batch_size = 64
+
+pub type PutError {
+  CapacityReached
+  StateAlreadyPresent
+}
+
+pub opaque type StateTable {
+  StateTable(entries: Dict(String, Entry), expiry: ExpiryIndex)
+}
 
 pub fn new() -> StateTable {
-  dict.new()
+  StateTable(dict.new(), expiry_new())
 }
 
 /// Record a new in-flight login attempt, keyed by its CSRF state token.
-///
-/// Also drops every already-expired entry first (an opportunistic sweep
-/// rather than a scheduled one — see `floodgate/oauth_state`'s module doc for
-/// why a timer is not worth it here): the table can only grow on this path, so
-/// bounding it here is enough to keep an abandoned login's entry from
-/// outliving it indefinitely.
+/// Prune at most `expiry_batch_size` expired entries, then reject overflow
+/// or a duplicate without replacing any valid attempt.
 pub fn put(
   table: StateTable,
   state: String,
   code_verifier: String,
   now: Int,
   ttl_seconds: Int,
-) -> StateTable {
-  table
-  |> expire(now)
-  |> dict.insert(state, Entry(code_verifier:, expires_at: now + ttl_seconds))
+) -> #(StateTable, Result(Nil, PutError)) {
+  let table = expire(table, now)
+  case dict.has_key(table.entries, state) {
+    True -> #(table, Error(StateAlreadyPresent))
+    False ->
+      case dict.size(table.entries) >= maximum_states {
+        True -> #(table, Error(CapacityReached))
+        False -> {
+          let expires_at = now + ttl_seconds
+          #(
+            StateTable(
+              dict.insert(
+                table.entries,
+                state,
+                Entry(code_verifier:, expires_at:),
+              ),
+              expiry_insert(table.expiry, #(expires_at, state)),
+            ),
+            Ok(Nil),
+          )
+        }
+      }
+  }
 }
 
 /// Validate and consume a CSRF state token: always removes it — single-use,
@@ -50,10 +68,14 @@ pub fn take(
   state: String,
   now: Int,
 ) -> #(StateTable, Result(String, Nil)) {
-  case dict.get(table, state) {
+  case dict.get(table.entries, state) {
     Error(Nil) -> #(table, Error(Nil))
     Ok(entry) -> {
-      let table = dict.delete(table, state)
+      let table =
+        StateTable(
+          dict.delete(table.entries, state),
+          expiry_delete(table.expiry, #(entry.expires_at, state)),
+        )
       case now < entry.expires_at {
         True -> #(table, Ok(entry.code_verifier))
         False -> #(table, Error(Nil))
@@ -62,7 +84,44 @@ pub fn take(
   }
 }
 
-/// Drop every entry that has expired by `now`.
+/// Drop at most `expiry_batch_size` entries that have expired by `now`.
 pub fn expire(table: StateTable, now: Int) -> StateTable {
-  dict.filter(table, fn(_state, entry) { entry.expires_at > now })
+  expire_batch(table, now, expiry_batch_size)
 }
+
+fn expire_batch(table: StateTable, now: Int, remaining: Int) -> StateTable {
+  case remaining <= 0 {
+    True -> table
+    False ->
+      case expiry_first(table.expiry) {
+        Ok(#(expires_at, state)) if expires_at <= now ->
+          expire_batch(
+            StateTable(
+              dict.delete(table.entries, state),
+              expiry_delete(table.expiry, #(expires_at, state)),
+            ),
+            now,
+            remaining - 1,
+          )
+        Ok(_) | Error(Nil) -> table
+      }
+  }
+}
+
+pub fn size(table: StateTable) -> Int {
+  dict.size(table.entries)
+}
+
+pub type ExpiryIndex
+
+@external(erlang, "floodgate_oauth_state_ffi", "expiry_new")
+fn expiry_new() -> ExpiryIndex
+
+@external(erlang, "floodgate_oauth_state_ffi", "expiry_insert")
+fn expiry_insert(index: ExpiryIndex, key: #(Int, String)) -> ExpiryIndex
+
+@external(erlang, "floodgate_oauth_state_ffi", "expiry_delete")
+fn expiry_delete(index: ExpiryIndex, key: #(Int, String)) -> ExpiryIndex
+
+@external(erlang, "floodgate_oauth_state_ffi", "expiry_first")
+fn expiry_first(index: ExpiryIndex) -> Result(#(Int, String), Nil)

@@ -377,19 +377,38 @@ fn handle(tables: Tables, message: Message) -> actor.Next(Tables, Message) {
           user.created_at,
         )),
       )
-    PutAdminSession(session, reply) ->
-      process.send(
-        reply,
+    PutAdminSession(session, reply) -> {
+      let written = {
+        use Nil <- result.try(prune_admin_sessions(tables, session.created_at))
         set.insert(tables.admin_sessions, session.id, #(
           session.user_id,
           session.created_at,
           session.expires_at,
-        )),
-      )
+        ))
+      }
+      process.send(reply, written)
+    }
     DeleteAdminSession(id, reply) ->
       process.send(reply, set.delete_key(tables.admin_sessions, id))
   }
   actor.continue(tables)
+}
+
+fn prune_admin_sessions(
+  tables: Tables,
+  now: Int,
+) -> Result(Nil, shelf.ShelfError) {
+  use sessions <- result.try(set.to_list(tables.admin_sessions))
+  let expired = list.filter(sessions, fn(entry) { entry.1.2 <= now })
+  use Nil <- result.try(
+    list.try_each(expired, fn(entry) {
+      set.delete_key(tables.admin_sessions, entry.0)
+    }),
+  )
+  case expired {
+    [] -> Ok(Nil)
+    [_, ..] -> set.sync(tables.admin_sessions)
+  }
 }
 
 fn write(

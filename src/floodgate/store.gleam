@@ -442,9 +442,8 @@ pub fn put_admin_session(
 }
 
 /// Look up an admin session by its opaque id. Callers still need to check
-/// `admin_auth.session_valid` — a stored session past its `expires_at` is not
-/// itself removed until an explicit `delete_admin_session` (e.g. logout),
-/// matching how tenant secrets are looked up without deleting on read.
+/// `admin_auth.session_valid`. Inserting a session prunes older sessions
+/// expired at its creation time; logout also removes a session explicitly.
 pub fn get_admin_session(
   backend: Backend,
   session_id: String,

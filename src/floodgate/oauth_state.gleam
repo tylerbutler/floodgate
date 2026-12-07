@@ -10,8 +10,8 @@
 //// process memory, not data a deployment needs to survive a restart for — an
 //// in-flight login across a restart just means retrying it — so neither
 //// storage backend needs a table for it, and there is no scheduled cleanup
-//// timer either; `oauth_state_logic.put` sweeps expired entries opportunistically
-//// on every new login attempt instead.
+//// timer either; `oauth_state_logic.put` prunes a bounded expiry batch on
+//// every new login attempt instead.
 
 import floodgate/oauth_state_logic as logic
 import floodgate/safe_call
@@ -21,8 +21,19 @@ import gleam/otp/supervision
 import gleam/result
 
 pub type Message {
-  Store(state: String, code_verifier: String, now: Int, ttl_seconds: Int)
+  Store(
+    state: String,
+    code_verifier: String,
+    now: Int,
+    ttl_seconds: Int,
+    reply: Subject(Result(Nil, logic.PutError)),
+  )
   Validate(state: String, now: Int, reply: Subject(Result(String, Nil)))
+}
+
+pub type StoreError {
+  Rejected(logic.PutError)
+  Unavailable(safe_call.CallError)
 }
 
 /// Allocate a fresh name for an oauth-state actor.
@@ -47,15 +58,19 @@ pub fn child_spec(
   supervision.worker(fn() { start_named(name) })
 }
 
-/// Record a new in-flight login attempt (fire-and-forget).
+/// Record a new attempt and wait for acceptance before redirecting.
 pub fn store(
   subject: Subject(Message),
   state: String,
   code_verifier: String,
   now: Int,
   ttl_seconds: Int,
-) -> Nil {
-  process.send(subject, Store(state:, code_verifier:, now:, ttl_seconds:))
+) -> Result(Nil, StoreError) {
+  safe_call.call(subject, 1000, fn(reply) {
+    Store(state:, code_verifier:, now:, ttl_seconds:, reply:)
+  })
+  |> result.map_error(Unavailable)
+  |> result.try(fn(stored) { result.map_error(stored, Rejected) })
 }
 
 /// Validate and consume a CSRF state token. See `oauth_state_logic.take` for
@@ -75,8 +90,12 @@ fn handle(
   msg: Message,
 ) -> actor.Next(logic.StateTable, Message) {
   case msg {
-    Store(state:, code_verifier:, now:, ttl_seconds:) ->
-      actor.continue(logic.put(table, state, code_verifier, now, ttl_seconds))
+    Store(state:, code_verifier:, now:, ttl_seconds:, reply:) -> {
+      let #(table, stored) =
+        logic.put(table, state, code_verifier, now, ttl_seconds)
+      process.send(reply, stored)
+      actor.continue(table)
+    }
     Validate(state:, now:, reply:) -> {
       let #(table, result) = logic.take(table, state, now)
       process.send(reply, result)

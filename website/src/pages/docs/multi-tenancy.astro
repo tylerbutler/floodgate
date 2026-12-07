@@ -63,6 +63,15 @@ import DocsNode from "../../layouts/DocsNode.astro";
 		cookie, with Secure enabled for HTTPS. OAuth state is expiring and
 		single-use.
 	</p>
+	<p>
+		Each server accepts at most 10,000 outstanding OAuth attempts for
+		180 seconds. When capacity is full or the state owner is unavailable,
+		<code>/auth/github</code> returns <code>503</code> with{" "}
+		<code>oauth_unavailable</code> instead of redirecting. Each new attempt
+		prunes at most 64 expired states; valid attempts are not evicted.
+		Creating an admin session removes sessions expired at its creation
+		time in both backends. Shelf persists these deletions.
+	</p>
 
 	<h2 class="rule-label">tenant management API</h2>
 	<p>
