@@ -398,6 +398,13 @@ Socket.IO or Phoenix with these fields:
 A document's initial summary already counts as a published head. A stale
 proposal receives a sequenced `summaryNack`; retry against the accepted head.
 
+Session calls allow 15 seconds for storage-backed work. A timeout does not
+cancel or replay a dispatched mutation. The document actor queues durable op
+delivery in sequence order, including a summary that finishes after its caller
+times out. Clients can also read those ops through `requestOps` or delta
+catch-up. An idle-sweep race retries once only when an admission receipt proves
+that the old actor did not start the request.
+
 The document actor writes the summary objects, proposal, response, and summary
 pointer in that order. It replies with normal publication success after the
 pointer write. The pointer stores the proposal sequence number, not the

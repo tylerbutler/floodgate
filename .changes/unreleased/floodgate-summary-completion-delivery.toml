@@ -1,0 +1,7 @@
+package = "floodgate"
+kind = "Fixed"
+body = """
+Keep completed summary ops visible to connected clients even when the request
+times out. Align session call budgets with storage and recover idle-sweep races
+only when the request was not admitted, without replaying mutations.
+"""

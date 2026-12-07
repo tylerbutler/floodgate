@@ -132,6 +132,30 @@ pub fn monitored_death_and_request_exceptions_remain_isolated_test() -> Nil {
   runtime.monitor_count() |> should.equal(monitors)
 }
 
+pub fn admission_distinguishes_normal_exit_before_and_after_execution_test() -> Nil {
+  list.each([False, True], fn(admit) {
+    let ready = process.new_subject()
+    let _target =
+      process.spawn_unlinked(fn() {
+        let subject = process.new_subject()
+        process.send(ready, subject)
+        let #(_reply, receipt) = process.receive_forever(subject)
+        case admit {
+          True -> process.send(receipt, Nil)
+          False -> Nil
+        }
+      })
+    let subject = process.receive(ready, 1000) |> should.be_ok
+    safe_call.call_admitted(subject, 1000, fn(reply, receipt) {
+      #(reply, receipt)
+    })
+    |> should.equal(case admit {
+      False -> Error(safe_call.NotDispatched)
+      True -> Error(safe_call.TargetExited(process.Normal))
+    })
+  })
+}
+
 pub fn death_observed_after_deadline_is_still_a_timeout_test() -> Nil {
   let ready = process.new_subject()
   let observed = process.new_subject()
@@ -210,7 +234,8 @@ pub fn timeout_is_not_replayed_when_actor_dies_before_caller_resumes_test() -> N
       put_op: fn(topic, sequence_number, body) {
         let release = process.new_subject()
         process.send(entered, release)
-        process.receive(release, 5000) |> should.equal(Ok(Nil))
+        process.receive(release, session.call_timeout_ms + 5000)
+        |> should.equal(Ok(Nil))
         backend.put_op(topic, sequence_number, body) |> should.be_ok
         process.kill(process.self())
         Ok(Nil)
@@ -236,7 +261,7 @@ pub fn timeout_is_not_replayed_when_actor_dies_before_caller_resumes_test() -> N
     use <- exception.defer(fn() { runtime.resume(caller) })
     // Let the deadline pass while the *caller* cannot run. Then complete the
     // durable write and kill the actor before allowing the caller to resume.
-    process.sleep(1100)
+    process.sleep(session.call_timeout_ms + 100)
     process.send(release, Nil)
     let assert Ok(process.ProcessDown(_, _, process.Killed)) =
       process.new_selector()

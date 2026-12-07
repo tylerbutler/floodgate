@@ -20,10 +20,13 @@ pub type CallError {
   Unavailable
   TargetExited(process.ExitReason)
   HelperExited(process.ExitReason)
+  /// A receipt-aware target exited before admitting the request.
+  NotDispatched
 }
 
 type Event(reply) {
   Reply(reply)
+  Admitted
   TargetDown(process.ExitReason)
   CallerDown
 }
@@ -40,6 +43,26 @@ pub fn call(
   timeout: Int,
   make_request: fn(Subject(reply)) -> message,
 ) -> Result(reply, CallError) {
+  perform_call(subject, timeout, False, fn(reply, _) { make_request(reply) })
+}
+
+/// The target must send the receipt before executing any request work.
+/// Receipt and reply signals precede its DOWN signal, so only an absent
+/// receipt proves that a failed call can be retried without replay.
+pub fn call_admitted(
+  subject: Subject(message),
+  timeout: Int,
+  make_request: fn(Subject(reply), Subject(Nil)) -> message,
+) -> Result(reply, CallError) {
+  perform_call(subject, timeout, True, make_request)
+}
+
+fn perform_call(
+  subject: Subject(message),
+  timeout: Int,
+  require_admission: Bool,
+  make_request: fn(Subject(reply), Subject(Nil)) -> message,
+) -> Result(reply, CallError) {
   let caller = process.self()
   let completed = process.new_subject()
   let helper =
@@ -47,38 +70,34 @@ pub fn call(
       let caller_monitor = process.monitor(caller)
       use <- exception.defer(fn() { process.demonitor_process(caller_monitor) })
       case process.subject_owner(subject) {
-        Error(Nil) -> process.send(completed, Error(Unavailable))
+        Error(Nil) ->
+          process.send(
+            completed,
+            Error(case require_admission {
+              True -> NotDispatched
+              False -> Unavailable
+            }),
+          )
         Ok(target) -> {
           let target_monitor = process.monitor(target)
           use <- exception.defer(fn() {
             process.demonitor_process(target_monitor)
           })
           let reply = process.new_subject()
+          let admitted = process.new_subject()
           let deadline = now_ms() + timeout
-          send_to_subject_owner(subject, target, make_request(reply))
-          let selected =
+          send_to_subject_owner(subject, target, make_request(reply, admitted))
+          let selector =
             process.new_selector()
             |> process.select_map(reply, Reply)
+            |> process.select_map(admitted, fn(_) { Admitted })
             |> process.select_specific_monitor(target_monitor, fn(down) {
               TargetDown(exit_reason(down))
             })
             |> process.select_specific_monitor(caller_monitor, fn(_) {
               CallerDown
             })
-            |> process.selector_receive(remaining(deadline))
-          case selected {
-            Ok(CallerDown) -> Nil
-            Ok(Reply(value)) -> process.send(completed, Ok(value))
-            Error(Nil) -> process.send(completed, Error(Timeout))
-            Ok(TargetDown(reason)) ->
-              // Conservatively classify death observed at/after the deadline
-              // as a timeout, even if the helper was descheduled meanwhile.
-              // No later liveness check can turn a timeout into a retry.
-              case now_ms() >= deadline {
-                True -> process.send(completed, Error(Timeout))
-                False -> process.send(completed, Error(TargetExited(reason)))
-              }
-          }
+          await_reply(selector, completed, deadline, !require_admission)
         }
       }
     })
@@ -102,6 +121,30 @@ pub fn call(
       result
     }
     HelperDown(reason) -> Error(HelperExited(reason))
+  }
+}
+
+fn await_reply(
+  selector: process.Selector(Event(reply)),
+  completed: Subject(Result(reply, CallError)),
+  deadline: Int,
+  admitted: Bool,
+) -> Nil {
+  case process.selector_receive(selector, remaining(deadline)) {
+    Ok(CallerDown) -> Nil
+    Ok(Admitted) -> await_reply(selector, completed, deadline, True)
+    Ok(Reply(value)) -> process.send(completed, Ok(value))
+    Error(Nil) -> process.send(completed, Error(Timeout))
+    Ok(TargetDown(reason)) ->
+      // A deadline remains indeterminate even when no receipt was observed.
+      process.send(
+        completed,
+        Error(case now_ms() >= deadline, admitted {
+          True, _ -> Timeout
+          False, False -> NotDispatched
+          False, True -> TargetExited(reason)
+        }),
+      )
   }
 }
 

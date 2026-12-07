@@ -2169,11 +2169,14 @@ pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
   }
   let entered = process.new_subject()
   let finished = process.new_subject()
+  let delivered = process.new_subject()
+  let builds = process.new_subject()
   let blocked =
     store.Backend(..backend, put_summary: fn(topic, sha, sequence_number) {
       let release = process.new_subject()
       process.send(entered, release)
-      let assert Ok(Nil) = process.receive(release, 5000)
+      let assert Ok(Nil) =
+        process.receive(release, session.call_timeout_ms + 5000)
       backend.put_summary(topic, sha, sequence_number)
     })
   let document_session = {
@@ -2186,13 +2189,14 @@ pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
   let _ =
     process.spawn_unlinked(fn() {
       let result =
-        session.submit_summary_messages(
+        session.submit_summary_messages_delivered(
           document_session,
           topic,
           "writer",
           1,
           0,
           fn(sequence_number, _, _, _, current) {
+            process.send(builds, Nil)
             let tree = summary_fixture.tree(backend, topic, "blocked")
             let sha =
               summary_fixture.commit(backend, topic, tree, [], "blocked")
@@ -2202,6 +2206,7 @@ pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
               Some(sha),
             )
           },
+          fn(ops) { process.send(delivered, ops) },
         )
       process.send(finished, result)
     })
@@ -2218,6 +2223,12 @@ pub fn timed_out_call_does_not_replace_a_live_publisher_test() -> Nil {
   process.send(release, Nil)
   let assert Error(_) = result
   session.document_owner(document_session, topic) |> should.equal(Ok(owner))
+  let completed = process.receive(delivered, 1000) |> should.be_ok
+  list.map(completed, fn(op) { op.0 }) |> should.equal([1, 2])
+  session.since(document_session, topic, 0) |> should.equal(Ok(completed))
+  process.receive(builds, 0) |> should.equal(Ok(Nil))
+  process.receive(builds, 0) |> should.equal(Error(Nil))
+  process.receive(delivered, 0) |> should.equal(Error(Nil))
   let assert Ok(_) = process.receive(finished, 2000)
   { store.get_ops(backend, topic) |> should.be_ok }
   |> list.length
