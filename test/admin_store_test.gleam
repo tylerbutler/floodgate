@@ -65,6 +65,60 @@ pub fn memory_backend_satisfies_admin_user_and_session_boundary_test() -> Nil {
   assert_admin_backend_contract({ memory_store.new() |> should.be_ok })
 }
 
+pub fn memory_sessions_prune_expired_rows_without_removing_valid_rows_test() -> Nil {
+  assert_session_pruning(memory_store.new() |> should.be_ok)
+}
+
+pub fn shelf_session_pruning_persists_across_owner_restart_test() -> Nil {
+  use backend, name, directory <- shared.with_store
+  assert_session_pruning(backend)
+  shared.restart(name, directory)
+  store.get_admin_session(backend, "expired")
+  |> should.equal(Error(store.NotFound))
+  store.get_admin_session(backend, "valid")
+  |> should.equal(Ok(admin_auth.AdminSession("valid", "user", 1000, 2000)))
+  store.get_admin_session(backend, "boundary")
+  |> should.equal(Ok(admin_auth.AdminSession("boundary", "user", 1000, 1061)))
+}
+
+fn assert_session_pruning(backend: store.Backend) -> Nil {
+  list.each(
+    [
+      admin_auth.AdminSession("expired", "user", 1000, 1060),
+      admin_auth.AdminSession("valid", "user", 1000, 2000),
+      admin_auth.AdminSession("boundary", "user", 1000, 1061),
+    ],
+    fn(session) {
+      store.put_admin_session(backend, session) |> should.equal(Ok(Nil))
+    },
+  )
+  store.get_admin_session(backend, "expired") |> should.be_ok
+  let fresh = admin_auth.AdminSession("fresh", "user", 1060, 2000)
+  store.put_admin_session(backend, fresh) |> should.equal(Ok(Nil))
+  store.get_admin_session(backend, "expired")
+  |> should.equal(Error(store.NotFound))
+  store.get_admin_session(backend, "valid")
+  |> should.equal(Ok(admin_auth.AdminSession("valid", "user", 1000, 2000)))
+  store.get_admin_session(backend, "boundary")
+  |> should.equal(Ok(admin_auth.AdminSession("boundary", "user", 1000, 1061)))
+  store.get_admin_session(backend, "fresh") |> should.equal(Ok(fresh))
+}
+
+pub fn shelf_pruning_failure_is_not_acknowledged_as_a_new_session_test() -> Nil {
+  use backend, _name, directory <- shared.with_store
+  let old = admin_auth.AdminSession("expired", "user", 1000, 1060)
+  store.put_admin_session(backend, old) |> should.equal(Ok(Nil))
+  shared.crash_file(directory <> "/admin_sessions.dets")
+  |> should.equal(Ok(Nil))
+  store.put_admin_session(
+    backend,
+    admin_auth.AdminSession("fresh", "user", 1060, 2000),
+  )
+  |> should.equal(Error(Nil))
+  store.get_admin_session(backend, "fresh")
+  |> should.equal(Error(store.NotFound))
+}
+
 /// The same contract, run against both backends, matching
 /// `tenant_store_test.assert_tenant_backend_contract`'s pattern.
 fn assert_admin_backend_contract(backend: store.Backend) -> Nil {

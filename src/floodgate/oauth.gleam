@@ -43,6 +43,8 @@ pub type OauthError {
   VestibuleError(VestibuleAuthError(Nil))
   /// The CSRF state was missing, unknown, expired, or already consumed.
   StateInvalid
+  /// The state owner rejected the attempt or could not acknowledge it.
+  StateStoreError(oauth_state.StoreError)
 }
 
 /// GitHub OAuth App credentials and callback URL, already resolved from
@@ -102,12 +104,15 @@ pub fn begin_auth(
     Ok(request) -> {
       let state = authorization_request.state(request)
       let code_verifier = authorization_request.code_verifier(request)
-      oauth_state.store(
-        state_actor,
-        state,
-        code_verifier,
-        now,
-        state_ttl_seconds,
+      use Nil <- result.try(
+        oauth_state.store(
+          state_actor,
+          state,
+          code_verifier,
+          now,
+          state_ttl_seconds,
+        )
+        |> result.map_error(StateStoreError),
       )
       Ok(authorization_request.url(request))
     }

@@ -438,11 +438,15 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
     PutAdminSession(session, reply) -> {
+      let sessions =
+        dict.filter(state.admin_sessions, fn(_id, stored) {
+          stored.expires_at > session.created_at
+        })
       process.send(reply, Nil)
       actor.continue(
         State(
           ..state,
-          admin_sessions: dict.insert(state.admin_sessions, session.id, session),
+          admin_sessions: dict.insert(sessions, session.id, session),
         ),
       )
     }
