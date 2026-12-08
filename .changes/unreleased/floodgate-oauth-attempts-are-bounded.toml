@@ -1,6 +1,0 @@
-package = "floodgate"
-kind = "Fixed"
-body = """
-OAuth attempts are bounded and expired admin sessions are removed.
-
-The server rejects new OAuth attempts with HTTP 503 when 10,000 states are outstanding, without evicting valid attempts. State insertion must be acknowledged before redirecting, and expiry cleanup has a fixed work limit per attempt. Creating an admin session prunes expired sessions in both storage backends and persists shelf deletions."""
