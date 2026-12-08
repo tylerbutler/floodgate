@@ -1,3 +1,0 @@
-package = "floodgate"
-kind = "Fixed"
-body = "Initial summaries preserve nested JSON nulls in Fluid blob content and Routerlicious quorum values. Unsupported values return an invalid-summary error instead of crashing during encoding."

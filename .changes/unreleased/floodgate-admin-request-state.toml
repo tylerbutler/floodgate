@@ -1,3 +1,0 @@
-package = "floodgate"
-kind = "Fixed"
-body = "Correct admin session-expiry warnings, remove sign-in tokens from browser URLs, ignore stale page and session responses, retain child effects during API calls, and report failed logout attempts."
