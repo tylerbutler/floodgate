@@ -215,6 +215,51 @@ pub fn submit_op_before_connect_is_nacked_test() -> Nil {
   push |> string.contains("Client not connected") |> should.be_true
 }
 
+// Only the server writes join, leave, and summary results. A client-sent
+// `join` has no `data`, and Fluid's protocol handler throws while parsing it,
+// so storing one would break every later load of the document.
+pub fn server_only_op_types_are_nacked_and_not_stored_test() -> Nil {
+  let document_id = "phx-server-only-types"
+  let token = token_for(document_id, ["doc:read", "doc:write"])
+  let #(channels, document_session, sent) = start_socket("s-reserved")
+  connect(channels, document_id, token, "s-reserved")
+  let assert Ok(_) = collect_until(sent, "connect_document_success")
+  let topic = store.topic(tenant, document_id)
+  let assert Ok(stored_before) = session.since(document_session, topic, 0)
+
+  list.each(
+    ["join", "leave", "summaryAck", "summaryNack", "noClient", "control"],
+    fn(kind) {
+      let payload =
+        json.object([
+          #("clientId", json.string("s-reserved")),
+          #(
+            "messageBatches",
+            json.preprocessed_array([
+              json.preprocessed_array([
+                json.object([
+                  #("clientSequenceNumber", json.int(1)),
+                  #("referenceSequenceNumber", json.int(1)),
+                  #("type", json.string(kind)),
+                  #("contents", json.null()),
+                ]),
+              ]),
+            ]),
+          ),
+        ])
+      route(
+        channels,
+        "s-reserved",
+        phoenix_event(document_id, "submitOp", json.to_string(payload)),
+      )
+      let assert Ok(nack) = collect_until(sent, "\"nack\"")
+      nack |> string.contains("Invalid message type") |> should.be_true
+    },
+  )
+
+  session.since(document_session, topic, 0) |> should.equal(Ok(stored_before))
+}
+
 // The Socket.IO path is unchanged: its join payload is the connect payload, so
 // the connected response comes back in the join reply itself.
 pub fn socketio_style_join_stays_single_phase_test() -> Nil {
