@@ -1,0 +1,6 @@
+package = "floodgate"
+kind = "Fixed"
+body = """
+Presence changes stay within their document topic.
+
+A socket can join several documents without overwriting its presence in another topic. Updates and topic leaves preserve the other registrations, while socket loss removes them all. Cleanup also works after the presence worker loses its local tracking state."""

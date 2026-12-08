@@ -43,7 +43,6 @@ pub type DocumentAssigns {
     topic: String,
     scopes: List(String),
     connected: Bool,
-    presence_joined: Bool,
     /// The token's verified user id, and the presence key derived from it.
     ///
     /// Deliberately not read back off the session roster: `connect_core` prefers
@@ -579,7 +578,6 @@ fn pending_assigns(topic: String) -> DocumentAssigns {
     topic: topic,
     scopes: [],
     connected: False,
-    presence_joined: False,
     user_id: "",
   )
 }
@@ -636,7 +634,7 @@ fn connect_core(
           json.to_string(client),
           client_join_data(client_id, client),
           now_seconds() * 1000,
-          fn() { presence_worker.cleanup(presence, client_id) },
+          fn() { presence_worker.cleanup(presence, client_id, topic) },
           fn(op) {
             let Registration(name) = registration
             process.send(
@@ -706,7 +704,6 @@ fn connect_core(
           topic: topic,
           scopes: types.scopes_to_strings(claims.scopes),
           connected: True,
-          presence_joined: False,
           user_id: claims.user.id,
         ),
         actions,
@@ -720,15 +717,10 @@ fn on_leave(
   presence: Subject(presence_worker.Message),
   assigns: DocumentAssigns,
 ) -> List(channel.Action(channel.Closing)) {
-  // Before the `connected` guard: this is the one funnel every termination
-  // reaches — a Socket.IO close, a Phoenix close, a heartbeat-sweep eviction, or
-  // an explicit `phx_leave` — and it is what makes a dropped socket stop being
-  // present without anyone waiting out a TTL. A no-op for a socket that never
-  // tracked, so it is safe to run unconditionally.
-  presence_worker.cleanup(presence, assigns.client_id)
   // A Phoenix socket that joined but never sent connect_document holds no
   // session membership, so there is nothing to tear down or announce.
   use <- bool.guard(when: !assigns.connected, return: [])
+  presence_worker.cleanup(presence, assigns.client_id, assigns.topic)
   let actions = case assigns.mode {
     session.Write -> {
       case
@@ -1198,22 +1190,13 @@ fn handle_in(
             assigns.user_id,
             meta,
           )
-          NoReply(DocumentAssigns(..assigns, presence_joined: True))
+          NoReply(assigns)
         }
       }
     e, True if e == presence_worker.event_update ->
-      case assigns.presence_joined, presence_meta(payload, assigns.client_id) {
-        False, _ ->
-          Push(
-            presence_worker.event_error,
-            presence_worker.error(
-              "not_joined",
-              "this connection has no presence to update",
-            ),
-            assigns,
-          )
-        _, Error(frame) -> Push(presence_worker.event_error, frame, assigns)
-        True, Ok(meta) -> {
+      case presence_meta(payload, assigns.client_id) {
+        Error(frame) -> Push(presence_worker.event_error, frame, assigns)
+        Ok(meta) -> {
           presence_worker.update(
             presence,
             assigns.client_id,
@@ -1227,8 +1210,8 @@ fn handle_in(
     // leave, or one racing the socket's own cleanup, is a no-op rather than an
     // error. The payload is ignored.
     e, True if e == presence_worker.event_leave -> {
-      presence_worker.leave(presence, assigns.client_id)
-      NoReply(DocumentAssigns(..assigns, presence_joined: False))
+      presence_worker.leave(presence, assigns.client_id, assigns.topic)
+      NoReply(assigns)
     }
     "requestOps", True ->
       case

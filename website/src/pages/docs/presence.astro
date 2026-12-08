@@ -55,8 +55,12 @@ import DocsNode from "../../layouts/DocsNode.astro";
 	</p>
 
 	<p>
-		Presence is per document connection: one registration per connection,
-		and a reconnect is a new client id and therefore a new session.
+		Presence is per document connection. A socket can join several document
+		topics; updating or leaving one topic does not change its presence in
+		the others. Closing the socket removes its presence from all joined
+		topics. A reconnect uses a new client id and starts a new session.
+		If tracking fails, the server sends <code>presence_unavailable</code>;
+		the client can retry <code>joinPresence</code> on the same connection.
 		Cross-node replication turns itself on when the BEAM node is
 		distributed (a named node) and stays off on an undistributed one, where
 		the only reachable peers would be other runtimes in the same OS

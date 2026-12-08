@@ -16,11 +16,15 @@
 import beryl/presence
 import beryl/presence/wire as presence_wire
 import gleam/dict.{type Dict}
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
+import gleam/io
 import gleam/json
+import gleam/list
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
+import gleam/set.{type Set}
 
 /// Client→server commands are camelCase like `submitOp`; server→client frames
 /// are snake_case like `connect_document_success`. That split is the existing
@@ -64,8 +68,9 @@ pub type Message {
   /// is actually subscribed to — and by definition there is no tracked session
   /// to read one from.
   Update(client_id: String, topic: String, meta: json.Json)
-  Leave(client_id: String)
-  Cleanup(client_id: String)
+  Leave(client_id: String, topic: String)
+  Cleanup(client_id: String, topic: String)
+  RetryCleanup(client_id: String, topic: String)
 }
 
 /// One tracked session. `ref` is beryl's opaque handle (also stamped into the
@@ -76,7 +81,13 @@ type Tracked {
 }
 
 type State {
-  State(presence: presence.Presence, push: Push, tracked: Dict(String, Tracked))
+  State(
+    presence: presence.Presence,
+    push: Push,
+    tracked: Dict(#(String, String), Tracked),
+    cleaning: Set(#(String, String)),
+    self: Subject(Message),
+  )
 }
 
 /// Allocate a fresh name for a presence worker.
@@ -96,7 +107,13 @@ pub fn start_named(
   presence: presence.Presence,
   push: Push,
 ) -> Result(actor.Started(Subject(Message)), actor.StartError) {
-  actor.new(State(presence:, push:, tracked: dict.new()))
+  actor.new(State(
+    presence:,
+    push:,
+    tracked: dict.new(),
+    cleaning: set.new(),
+    self: from_name(name),
+  ))
   |> actor.on_message(handle)
   |> actor.named(name)
   |> actor.start
@@ -133,13 +150,22 @@ pub fn update(
 
 /// Drop this connection's presence. A connection with none is a silent no-op —
 /// a duplicate leave, or one racing the socket's own cleanup, must not error.
-pub fn leave(worker: Subject(Message), client_id: String) -> Nil {
-  process.send(worker, Leave(client_id:))
+pub fn leave(
+  worker: Subject(Message),
+  client_id: String,
+  topic: String,
+) -> Nil {
+  process.send(worker, Leave(client_id:, topic:))
 }
 
-/// Drop presence because the socket went away. Same no-op contract as `leave`.
-pub fn cleanup(worker: Subject(Message), client_id: String) -> Nil {
-  process.send(worker, Cleanup(client_id:))
+/// Drop presence because this document channel went away.
+/// Socket death terminates every channel, cleaning each topic independently.
+pub fn cleanup(
+  worker: Subject(Message),
+  client_id: String,
+  topic: String,
+) -> Nil {
+  process.send(worker, Cleanup(client_id:, topic:))
 }
 
 /// A `presence_error` frame. Presence commands are pushes with no reply channel,
@@ -154,35 +180,49 @@ pub fn error(code: String, message: String) -> json.Json {
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
     Join(client_id:, topic:, key:, meta:) ->
-      case dict.get(state.tracked, client_id) {
+      case
+        set.contains(state.cleaning, #(client_id, topic)),
+        dict.get(state.tracked, #(client_id, topic))
+      {
+        True, _ -> {
+          state.push(
+            client_id,
+            topic,
+            event_error,
+            error("presence_unavailable", "presence cleanup is pending"),
+          )
+          actor.continue(state)
+        }
         // Already tracked: this is a re-join on a live session, so re-track
         // rather than re-snapshot. Watershed silently discards a second
         // `presence_state` *and* the diffs racing it, so sending one would be
         // worse than useless.
-        Ok(previous) ->
+        False, Ok(previous) ->
           actor.continue(retrack(state, client_id, previous, meta))
-        Error(Nil) -> {
+        False, Error(Nil) -> {
           // Snapshot *before* tracking, so the joiner learns of its own session
           // from the diff beryl's `on_diff` broadcasts, not from the snapshot.
           // A remote diff racing the snapshot is just a diff the client queues,
           // which is why this needs no lock on the topic.
-          state.push(
-            client_id,
-            topic,
-            event_state,
-            presence_wire.encode_state(
-              presence.list(state.presence, topic)
-              |> result.unwrap([]),
-            ),
-          )
-          case presence.track(state.presence, topic, key, client_id, meta) {
+          let tracked = {
+            use entries <- result.try(presence.list(state.presence, topic))
+            state.push(
+              client_id,
+              topic,
+              event_state,
+              presence_wire.encode_state(entries),
+            )
+            presence.track(state.presence, topic, key, client_id, meta)
+            |> result.replace_error(Nil)
+          }
+          case tracked {
             Ok(ref) ->
               actor.continue(
                 State(
                   ..state,
                   tracked: dict.insert(
                     state.tracked,
-                    client_id,
+                    #(client_id, topic),
                     Tracked(ref:, topic:, key:),
                   ),
                 ),
@@ -201,7 +241,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       }
 
     Update(client_id:, topic:, meta:) ->
-      case dict.get(state.tracked, client_id) {
+      case dict.get(state.tracked, #(client_id, topic)) {
         Error(Nil) -> {
           state.push(
             client_id,
@@ -215,21 +255,78 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           actor.continue(retrack(state, client_id, previous, meta))
       }
 
-    // Unguarded: this map is the only record that a session was
-    // ever tracked, and it does not survive a restart of this actor. Asking
-    // beryl unconditionally is what stops a worker crash stranding live sessions
-    // in the roster forever, since a guarded cleanup would find an empty map and
-    // decide there was nothing to remove. Beryl no-ops on an unknown session.
-    Leave(client_id:) | Cleanup(client_id:) -> untracked(state, client_id)
+    Leave(client_id:, topic:) | Cleanup(client_id:, topic:) ->
+      case set.contains(state.cleaning, #(client_id, topic)) {
+        True -> actor.continue(state)
+        False ->
+          untracked(
+            State(
+              ..state,
+              tracked: dict.delete(state.tracked, #(client_id, topic)),
+              cleaning: set.insert(state.cleaning, #(client_id, topic)),
+            ),
+            client_id,
+            topic,
+          )
+      }
+    RetryCleanup(client_id:, topic:) ->
+      case set.contains(state.cleaning, #(client_id, topic)) {
+        True -> untracked(state, client_id, topic)
+        False -> actor.continue(state)
+      }
   }
 }
 
-/// Drop a session from beryl and from the ref map.
-fn untracked(state: State, client_id: String) -> actor.Next(State, Message) {
-  // `untrack_all` rather than `untrack(ref)`: it clears the session on every
-  // topic, so it stays correct if a socket ever tracks more than one.
-  let _ = presence.untrack_all(state.presence, client_id)
-  actor.continue(State(..state, tracked: dict.delete(state.tracked, client_id)))
+/// Recover refs from Beryl so cleanup also works after worker state loss.
+fn untracked(
+  state: State,
+  client_id: String,
+  topic: String,
+) -> actor.Next(State, Message) {
+  let removed = {
+    // A successful queued no-op fences mutations that outlived their timeout.
+    use Nil <- result.try(
+      presence.untrack(state.presence, "") |> result.replace_error(Nil),
+    )
+    use entries <- result.try(presence.list(state.presence, topic))
+    list.try_fold(entries, Nil, fn(_, entry) {
+      case entry.session_id == client_id {
+        False -> Ok(Nil)
+        True -> {
+          use ref <- result.try(
+            json.parse(
+              json.to_string(entry.meta),
+              decode.field("phx_ref", decode.string, decode.success),
+            )
+            |> result.replace_error(Nil),
+          )
+          // Beryl only removes refs owned by this presence actor.
+          presence.untrack(state.presence, ref) |> result.replace_error(Nil)
+        }
+      }
+    })
+  }
+  case removed {
+    Ok(Nil) ->
+      actor.continue(
+        State(
+          ..state,
+          cleaning: set.delete(state.cleaning, #(client_id, topic)),
+        ),
+      )
+    Error(Nil) -> {
+      state.push(
+        client_id,
+        topic,
+        event_error,
+        error("presence_unavailable", "presence cleanup failed"),
+      )
+      io.println_error("Presence cleanup failed for " <> topic <> "; retrying")
+      let _ =
+        process.send_after(state.self, 100, RetryCleanup(client_id:, topic:))
+      actor.continue(state)
+    }
+  }
 }
 
 /// Replace a tracked session's metadata under its existing topic and key.
@@ -245,7 +342,7 @@ fn retrack(
         ..state,
         tracked: dict.insert(
           state.tracked,
-          client_id,
+          #(client_id, previous.topic),
           Tracked(..previous, ref: ref),
         ),
       )
@@ -264,7 +361,7 @@ fn retrack(
             ..state,
             tracked: dict.insert(
               state.tracked,
-              client_id,
+              #(client_id, previous.topic),
               Tracked(..previous, ref: ref),
             ),
           )
