@@ -5,7 +5,7 @@
 //// There is **one actor per document**, not one for all of them. Previously a
 //// single actor sequenced every document through one mailbox, which made it
 //// both a throughput bottleneck (a slow `create_initialized` — it runs the
-//// initial-summary build inside the mailbox, hence its 10 s timeout — stalled
+//// initial-summary build inside the mailbox, hence its 15 s timeout — stalled
 //// every other document) and a single crash domain (one crash discarded
 //// `client_states` for every document at once, nacking every connected client
 //// until it rejoined). Now a crash only resets one document's live client
@@ -57,6 +57,9 @@ import gleam/result
 import gleam/time/timestamp
 import spillway/sequencing
 
+/// Allow a cold storage open (10 s) and a write-through retry (5 s).
+pub const call_timeout_ms = 15_000
+
 /// A handle onto a document session.
 ///
 /// This holds the registry owner's registered *name*, not any `Subject`, so a
@@ -98,6 +101,7 @@ pub fn mode_to_string(mode: Mode) -> String {
 }
 
 pub type Message {
+  Dispatch(request: Message, admitted: Subject(Nil))
   Create(topic: String, reply: Subject(Result(Bool, Nil)))
   CreateInitialized(
     topic: String,
@@ -150,6 +154,7 @@ pub type Message {
     client_sequence_number: Int,
     reference_sequence_number: Int,
     build: fn(Int, Int) -> String,
+    delivered: fn(List(#(Int, String))) -> Nil,
     reply: Subject(Result(SubmitMessageResult, Nil)),
   )
   SubmitSummary(
@@ -169,6 +174,7 @@ pub type Message {
     reference_sequence_number: Int,
     build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
       #(String, String, Option(String)),
+    delivered: fn(List(#(Int, String))) -> Nil,
     reply: Subject(Result(SubmitSummaryMessagesResult, Nil)),
   )
   Clients(topic: String, reply: Subject(List(String)))
@@ -563,13 +569,15 @@ fn start_document_actor(
   session: Session,
   topic: String,
 ) -> Result(Subject(Message), Nil) {
-  safe_call.call(owner_subject(session), 1000, EnsureStarted(topic, _))
+  safe_call.call(owner_subject(session), call_timeout_ms, EnsureStarted(
+    topic,
+    _,
+  ))
   |> result.replace_error(Nil)
   |> result.flatten
 }
 
-/// Retry observed pre-deadline death once. Timeouts never replay, even when
-/// the actor completes a durable write and dies immediately after the deadline.
+/// Retry once only with proof that the actor never admitted the request.
 fn call_document(
   session: Session,
   topic: String,
@@ -577,15 +585,20 @@ fn call_document(
   make: fn(Subject(reply)) -> Message,
 ) -> Result(reply, Nil) {
   use subject <- result.try(resolve(session, topic))
-  case safe_call.call(subject, timeout, make) {
+  case
+    safe_call.call_admitted(subject, timeout, fn(reply, admitted) {
+      Dispatch(make(reply), admitted)
+    })
+  {
     Ok(value) -> Ok(value)
-    Error(safe_call.Timeout) | Error(safe_call.HelperExited(_)) -> Error(Nil)
-    Error(safe_call.Unavailable) | Error(safe_call.TargetExited(_)) -> {
-      // Document subjects are PID-bound, not restart-rebound named subjects.
+    Error(safe_call.NotDispatched) -> {
       use replacement <- result.try(start_document_actor(session, topic))
-      safe_call.call(replacement, timeout, make)
+      safe_call.call_admitted(replacement, timeout, fn(reply, admitted) {
+        Dispatch(make(reply), admitted)
+      })
       |> result.replace_error(Nil)
     }
+    Error(_) -> Error(Nil)
   }
 }
 
@@ -597,9 +610,7 @@ fn call_document_once(
   timeout: Int,
   make: fn(Subject(reply)) -> Message,
 ) -> Result(reply, Nil) {
-  use subject <- result.try(resolve(session, topic))
-  safe_call.call(subject, timeout, make)
-  |> result.replace_error(Nil)
+  call_document(session, topic, timeout, make)
 }
 
 fn subject_is_alive(subject: Subject(Message)) -> Bool {
@@ -620,7 +631,7 @@ fn send_document(session: Session, topic: String, message: Message) -> Nil {
 }
 
 pub fn create(session: Session, topic: String) -> Result(Bool, Nil) {
-  call_document(session, topic, 1000, Create(topic, _))
+  call_document(session, topic, call_timeout_ms, Create(topic, _))
   |> result.flatten
 }
 
@@ -629,7 +640,11 @@ pub fn create_initialized(
   topic: String,
   build: fn() -> Result(Option(#(String, Int)), initial_summary.PersistError),
 ) -> Result(CreateInitializedResult, Nil) {
-  call_document_once(session, topic, 10_000, CreateInitialized(topic, build, _))
+  call_document_once(session, topic, call_timeout_ms, CreateInitialized(
+    topic,
+    build,
+    _,
+  ))
   |> result.flatten
 }
 
@@ -638,7 +653,7 @@ pub fn join(
   topic: String,
   client_id: String,
 ) -> Result(Bool, Nil) {
-  call_document(session, topic, 1000, Join(topic, client_id, _))
+  call_document(session, topic, call_timeout_ms, Join(topic, client_id, _))
   |> result.flatten
 }
 
@@ -699,7 +714,7 @@ fn connect_with_owner(
   timestamp: Int,
   owner: Option(ClientOwner),
 ) -> Result(ConnectionResult, Nil) {
-  call_document(session, topic, 1000, Connect(
+  call_document(session, topic, call_timeout_ms, Connect(
     topic,
     client_id,
     mode,
@@ -718,7 +733,12 @@ pub fn join_presence(
   client_id: String,
   mode: Mode,
 ) -> Result(Bool, Nil) {
-  call_document(session, topic, 1000, JoinPresence(topic, client_id, mode, _))
+  call_document(session, topic, call_timeout_ms, JoinPresence(
+    topic,
+    client_id,
+    mode,
+    _,
+  ))
   |> result.flatten
 }
 
@@ -729,7 +749,7 @@ pub fn join_sequenced(
   data: String,
   timestamp: Int,
 ) -> Result(JoinResult, Nil) {
-  call_document(session, topic, 1000, JoinSequenced(
+  call_document(session, topic, call_timeout_ms, JoinSequenced(
     topic,
     client_id,
     data,
@@ -747,7 +767,7 @@ pub fn submit(
   reference_sequence_number: Int,
   contents: String,
 ) -> Result(SubmitResult, Nil) {
-  call_document(session, topic, 1000, Submit(
+  call_document(session, topic, call_timeout_ms, Submit(
     topic,
     client_id,
     client_sequence_number,
@@ -766,12 +786,34 @@ pub fn submit_message(
   reference_sequence_number: Int,
   build: fn(Int, Int) -> String,
 ) -> Result(SubmitMessageResult, Nil) {
-  call_document(session, topic, 1000, SubmitMessage(
+  submit_message_delivered(
+    session,
     topic,
     client_id,
     client_sequence_number,
     reference_sequence_number,
     build,
+    fn(_) { Nil },
+  )
+}
+
+/// Delivery runs in sequencing order after durability, even after timeout.
+pub fn submit_message_delivered(
+  session: Session,
+  topic: String,
+  client_id: String,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
+  build: fn(Int, Int) -> String,
+  delivered: fn(List(#(Int, String))) -> Nil,
+) -> Result(SubmitMessageResult, Nil) {
+  call_document(session, topic, call_timeout_ms, SubmitMessage(
+    topic,
+    client_id,
+    client_sequence_number,
+    reference_sequence_number,
+    build,
+    delivered,
     _,
   ))
   |> result.flatten
@@ -787,7 +829,7 @@ pub fn submit_summary(
   response_contents: String,
   handle: Option(String),
 ) -> Result(SubmitSummaryResult, Nil) {
-  call_document_once(session, topic, 1000, SubmitSummary(
+  call_document_once(session, topic, call_timeout_ms, SubmitSummary(
     topic,
     client_id,
     client_sequence_number,
@@ -809,12 +851,35 @@ pub fn submit_summary_messages(
   build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
     #(String, String, Option(String)),
 ) -> Result(SubmitSummaryMessagesResult, Nil) {
-  call_document_once(session, topic, 1000, SubmitSummaryMessages(
+  submit_summary_messages_delivered(
+    session,
     topic,
     client_id,
     client_sequence_number,
     reference_sequence_number,
     build,
+    fn(_) { Nil },
+  )
+}
+
+/// Keep summary delivery independent of the requesting channel's lifetime.
+pub fn submit_summary_messages_delivered(
+  session: Session,
+  topic: String,
+  client_id: String,
+  client_sequence_number: Int,
+  reference_sequence_number: Int,
+  build: fn(Int, Int, Int, List(#(String, String)), #(String, Int)) ->
+    #(String, String, Option(String)),
+  delivered: fn(List(#(Int, String))) -> Nil,
+) -> Result(SubmitSummaryMessagesResult, Nil) {
+  call_document_once(session, topic, call_timeout_ms, SubmitSummaryMessages(
+    topic,
+    client_id,
+    client_sequence_number,
+    reference_sequence_number,
+    build,
+    delivered,
     _,
   ))
   |> result.flatten
@@ -838,7 +903,7 @@ pub fn leave_sequenced(
   client_id: String,
   timestamp: Int,
 ) -> Result(LeaveResult, Nil) {
-  call_document(session, topic, 1000, LeaveSequenced(
+  call_document(session, topic, call_timeout_ms, LeaveSequenced(
     topic,
     client_id,
     timestamp,
@@ -867,7 +932,7 @@ pub fn since(
 pub fn clients(session: Session, topic: String) -> Result(List(String), Nil) {
   case document_registry.lookup(registry(session), topic) {
     Ok(subject) ->
-      safe_call.call(subject, 1000, Clients(topic, _))
+      safe_call.call(subject, call_timeout_ms, Clients(topic, _))
       |> result.replace_error(Nil)
     // A document with no actor has no presence: `document_state.rehydrate` starts
     // with an empty roster, so the old code's answer here was `[]` too.
@@ -881,7 +946,7 @@ pub fn roster(
 ) -> Result(List(#(String, String)), Nil) {
   case document_registry.lookup(registry(session), topic) {
     Ok(subject) ->
-      safe_call.call(subject, 1000, Roster(topic, _))
+      safe_call.call(subject, call_timeout_ms, Roster(topic, _))
       |> result.replace_error(Nil)
     Error(Nil) -> Ok([])
   }
@@ -894,9 +959,16 @@ pub fn roster(
 pub fn exists(session: Session, topic: String) -> Result(Bool, Nil) {
   case document_registry.lookup(registry(session), topic) {
     Ok(subject) ->
-      safe_call.call(subject, 1000, Exists(topic, _))
-      |> result.replace_error(Nil)
-      |> result.flatten
+      case
+        safe_call.call_admitted(subject, call_timeout_ms, fn(reply, admitted) {
+          Dispatch(Exists(topic, reply), admitted)
+        })
+      {
+        Ok(value) -> value
+        Error(safe_call.NotDispatched) ->
+          document_state.stored_document_exists(session.storage, topic)
+        Error(_) -> Error(Nil)
+      }
     Error(Nil) -> document_state.stored_document_exists(session.storage, topic)
   }
 }
@@ -904,15 +976,24 @@ pub fn exists(session: Session, topic: String) -> Result(Bool, Nil) {
 pub fn sequence_number(session: Session, topic: String) -> Result(Int, Nil) {
   case document_registry.lookup(registry(session), topic) {
     Ok(subject) ->
-      safe_call.call(subject, 1000, SequenceNumber(topic, _))
-      |> result.replace_error(Nil)
-      |> result.flatten
+      case
+        safe_call.call_admitted(subject, call_timeout_ms, fn(reply, admitted) {
+          Dispatch(SequenceNumber(topic, reply), admitted)
+        })
+      {
+        Ok(value) -> value
+        Error(safe_call.NotDispatched) -> stored_sequence_number(session, topic)
+        Error(_) -> Error(Nil)
+      }
     // Same rebuild the actor would do on its first touch, without keeping it.
-    Error(Nil) ->
-      document_state.rehydrate(session.storage, topic)
-      |> result.map(fn(document) { document.sequence_state.sequence_number })
-      |> result.replace_error(Nil)
+    Error(Nil) -> stored_sequence_number(session, topic)
   }
+}
+
+fn stored_sequence_number(session: Session, topic: String) -> Result(Int, Nil) {
+  document_state.rehydrate(session.storage, topic)
+  |> result.map(fn(document) { document.sequence_state.sequence_number })
+  |> result.replace_error(Nil)
 }
 
 /// Set the stored summary pointer.
@@ -927,7 +1008,7 @@ pub fn set_summary(
   handle: String,
   sequence_number: Int,
 ) -> Result(Nil, Nil) {
-  call_document(session, topic, 1000, SetSummary(
+  call_document(session, topic, call_timeout_ms, SetSummary(
     topic,
     handle,
     sequence_number,
@@ -962,7 +1043,7 @@ pub fn initialize_summary(
   handle: String,
   sequence_number: Int,
 ) -> Result(Nil, Nil) {
-  call_document(session, topic, 1000, InitializeSummary(
+  call_document(session, topic, call_timeout_ms, InitializeSummary(
     topic,
     handle,
     sequence_number,
@@ -995,7 +1076,7 @@ pub fn published_summary(
   {
     False -> Ok(None)
     True ->
-      call_document_once(session, topic, 10_000, PublishedSummary)
+      call_document_once(session, topic, call_timeout_ms, PublishedSummary)
       |> result.replace_error(git.StorageUnavailable)
       |> result.flatten
   }
@@ -1015,7 +1096,7 @@ pub fn write_ref(
       call_document_once(
         session,
         store.topic(tenant, document_id),
-        10_000,
+        call_timeout_ms,
         WriteHeadRef(
           tenant,
           ref,
@@ -1399,6 +1480,10 @@ fn handle(
   message: Message,
 ) -> actor.Next(DocumentState, Message) {
   case message {
+    Dispatch(request, admitted) -> {
+      process.send(admitted, Nil)
+      handle(topic, storage, registry, idle_ms, state, request)
+    }
     ClientDown(down) -> {
       let monitor = case down {
         process.ProcessDown(monitor:, ..) | process.PortDown(monitor:, ..) ->
@@ -1870,6 +1955,7 @@ fn handle(
       client_sequence_number,
       reference_sequence_number,
       build,
+      delivered,
       reply,
     ) -> {
       use document <- read_or_reply(
@@ -1892,6 +1978,7 @@ fn handle(
         )) -> {
           let message = build(sequence_number, minimum_sequence_number)
           persist_op(storage, topic, sequence_number, message)
+          delivered([#(sequence_number, message)])
           process.send(
             reply,
             Ok(MessageAssigned(
@@ -2010,6 +2097,7 @@ fn handle(
       client_sequence_number,
       reference_sequence_number,
       build,
+      delivered,
       reply,
     ) -> {
       use document <- read_or_reply(
@@ -2051,6 +2139,10 @@ fn handle(
               persist_summary(storage, topic, handle, summary_sequence_number)
             None -> Nil
           }
+          delivered([
+            #(summary_sequence_number, summary_message),
+            #(response_sequence_number, response_message),
+          ])
           process.send(
             reply,
             Ok(SummaryMessagesAssigned(

@@ -1,3 +1,4 @@
+import exception
 import floodgate/git
 import floodgate/initial_summary
 import floodgate/memory_store
@@ -380,6 +381,45 @@ pub fn queued_valid_create_runs_once_after_invalid_create_test() -> Nil {
     )
     queued_valid_create(configuration.1)
   })
+}
+
+pub fn idle_sweep_before_admission_recovers_reads_and_create_test() -> Nil {
+  use <- runtime.with_environment("FLOODGATE_DOC_IDLE_MS", Some("20"))
+  list.each(["exists", "sequence", "create"], swept_request)
+}
+
+fn swept_request(kind: String) -> Nil {
+  let document_session = session.start() |> should.be_ok
+  let topic = store.topic("admission", "swept")
+  session.create(document_session, topic) |> should.equal(Ok(False))
+  let owner = session.document_owner(document_session, topic) |> should.be_ok
+  runtime.suspend(owner) |> should.be_true
+  let finished = process.new_subject()
+  {
+    use <- exception.defer(fn() { runtime.resume(owner) })
+    process.sleep(40)
+    let _caller =
+      process.spawn_unlinked(fn() {
+        case kind {
+          "exists" ->
+            session.exists(document_session, topic) |> should.equal(Ok(True))
+          "sequence" ->
+            session.sequence_number(document_session, topic)
+            |> should.equal(Ok(0))
+          _ ->
+            session.create_initialized(document_session, topic, fn() {
+              panic as "An existing document must not be rebuilt"
+            })
+            |> should.equal(Ok(session.AlreadyExists))
+        }
+        process.send(finished, Nil)
+      })
+    runtime.await(fn() { runtime.message_count_for(owner) == Ok(2) }, 100)
+  }
+  process.receive(finished, 1000) |> should.equal(Ok(Nil))
+  runtime.await(fn() { session.cached_documents(document_session) == 0 }, 100)
+  session.exists(document_session, topic) |> should.equal(Ok(True))
+  session.sequence_number(document_session, topic) |> should.equal(Ok(0))
 }
 
 fn queued_valid_create(queued_sweeps: Int) -> Nil {

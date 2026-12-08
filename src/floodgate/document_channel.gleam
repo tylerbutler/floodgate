@@ -20,6 +20,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/int
+import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -129,6 +130,7 @@ pub opaque type RegistrationMessage {
     reply: Subject(Result(channel.Sender(DocumentInfo), Nil)),
   )
   BroadcastPresence(presence.Diff)
+  BroadcastOps(topic: String, ops: List(#(Int, String)), reply: Subject(Bool))
   TargetDown(process.Down)
   BroadcastDeparture(
     topic: String,
@@ -288,6 +290,24 @@ pub fn registration_child_spec(
               Nil
             }
           }
+          actor.continue(state)
+        }
+        BroadcastOps(topic, ops, reply) -> {
+          let delivered = case state.sockets {
+            None -> False
+            Some(sockets) ->
+              beryl.broadcast(
+                sockets,
+                topic,
+                events.op,
+                json.preprocessed_array(list.map(
+                  ops,
+                  session.stored_message_to_json,
+                )),
+              )
+              |> result.is_ok
+          }
+          process.send(reply, delivered)
           actor.continue(state)
         }
       }
@@ -1164,7 +1184,7 @@ fn handle_in(
       )
     _, False -> NoReply(assigns)
     e, True if e == events.submit_op ->
-      submit_op(document_session, payload, assigns)
+      submit_op(document_session, registration, payload, assigns)
     e, True if e == events.submit_signal ->
       submit_signals(document_session, registration, payload, assigns)
     e, True if e == presence_worker.event_join ->
@@ -1297,11 +1317,13 @@ fn connect_phase_two(
 
 fn submit_op(
   document_session: Session,
+  registration: Registration,
   payload: Dynamic,
   assigns: DocumentAssigns,
 ) -> ChannelResult {
   case assigns.mode {
-    session.Write -> submit_writable_ops(document_session, payload, assigns)
+    session.Write ->
+      submit_writable_ops(document_session, registration, payload, assigns)
     session.Read ->
       Push(
         events.nack,
@@ -1315,6 +1337,7 @@ fn submit_op(
 
 fn submit_writable_ops(
   document_session: Session,
+  registration: Registration,
   payload: Dynamic,
   assigns: DocumentAssigns,
 ) -> ChannelResult {
@@ -1348,6 +1371,7 @@ fn submit_writable_ops(
                 True ->
                   submit_summary_op(
                     document_session,
+                    registration,
                     op,
                     assigns,
                     nacks,
@@ -1369,7 +1393,7 @@ fn submit_writable_ops(
               }
             _ ->
               case
-                session.submit_message(
+                session.submit_message_delivered(
                   document_session,
                   assigns.topic,
                   assigns.client_id,
@@ -1384,22 +1408,10 @@ fn submit_writable_ops(
                     )
                     |> json.to_string
                   },
+                  deliver_ops(registration, assigns.topic),
                 )
               {
-                Ok(session.MessageAssigned(sequence_number, _, message)) -> {
-                  #(nacks, [
-                    channel.broadcast(
-                      events.op,
-                      json.preprocessed_array([
-                        session.stored_message_to_json(#(
-                          sequence_number,
-                          message,
-                        )),
-                      ]),
-                    ),
-                    ..broadcasts
-                  ])
-                }
+                Ok(session.MessageAssigned(..)) -> #(nacks, broadcasts)
                 Error(Nil) -> #(
                   [
                     nack_json(Some(op), 0, 503, "Storage is unavailable"),
@@ -1441,13 +1453,14 @@ fn submit_writable_ops(
 
 fn submit_summary_op(
   document_session: Session,
+  registration: Registration,
   op: SubmittedOp,
   assigns: DocumentAssigns,
   nacks: List(json.Json),
   broadcasts: List(channel.Action(channel.Active)),
 ) -> #(List(json.Json), List(channel.Action(channel.Active))) {
   case
-    session.submit_summary_messages(
+    session.submit_summary_messages_delivered(
       document_session,
       assigns.topic,
       assigns.client_id,
@@ -1516,32 +1529,10 @@ fn submit_summary_op(
           outcome.0,
         )
       },
+      deliver_ops(registration, assigns.topic),
     )
   {
-    Ok(session.SummaryMessagesAssigned(
-      summary_sequence_number,
-      response_sequence_number,
-      _,
-      summary_message,
-      response_message,
-    )) -> {
-      #(nacks, [
-        channel.broadcast(
-          events.op,
-          json.preprocessed_array([
-            session.stored_message_to_json(#(
-              summary_sequence_number,
-              summary_message,
-            )),
-            session.stored_message_to_json(#(
-              response_sequence_number,
-              response_message,
-            )),
-          ]),
-        ),
-        ..broadcasts
-      ])
-    }
+    Ok(session.SummaryMessagesAssigned(..)) -> #(nacks, broadcasts)
     Error(Nil) -> #(
       [nack_json(Some(op), 0, 503, "Storage is unavailable"), ..nacks],
       broadcasts,
@@ -1558,6 +1549,30 @@ fn submit_summary_op(
       ],
       broadcasts,
     )
+  }
+}
+
+fn deliver_ops(
+  registration: Registration,
+  topic: String,
+) -> fn(List(#(Int, String))) -> Nil {
+  let Registration(name) = registration
+  fn(ops) {
+    case
+      safe_call.call(
+        process.named_subject(name),
+        session.call_timeout_ms,
+        BroadcastOps(topic, ops, _),
+      )
+    {
+      Ok(True) -> Nil
+      Ok(False) | Error(_) ->
+        io.println_error(
+          "Document op delivery failed for "
+          <> topic
+          <> "; durable ops remain available through requestOps",
+        )
+    }
   }
 }
 

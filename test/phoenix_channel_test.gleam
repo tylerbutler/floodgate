@@ -4,14 +4,18 @@
 //// Phoenix V2 frames, so these cover the codec inversion and the channel.
 
 import beryl
+import beryl/channel
 import beryl/socket
 import beryl/transport
+import beryl/wire
 import beryl/wire/codec
+import exception
 import floodgate
 import floodgate/auth
 import floodgate/document_channel
 import floodgate/git
 import floodgate/memory_store
+import floodgate/presence_worker
 import floodgate/session
 import floodgate/store
 import gleam/dynamic/decode
@@ -20,8 +24,10 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/static_supervisor
 import gleam/string
 import gleeunit/should
+import runtime_test_support as runtime
 import silt/object
 import summary_fixture
 
@@ -40,10 +46,15 @@ fn now() -> Int
 fn start_socket(
   socket_id: String,
 ) -> #(beryl.Sockets, session.Session, process.Subject(String)) {
+  start_socket_with_backend(socket_id, memory_store.new() |> should.be_ok)
+}
+
+fn start_socket_with_backend(
+  socket_id: String,
+  backend: store.Backend,
+) -> #(beryl.Sockets, session.Session, process.Subject(String)) {
   let assert Ok(#(channels, document_session)) =
-    floodgate.start_with_backend(tenant, secret, {
-      memory_store.new() |> should.be_ok
-    })
+    floodgate.start_with_backend(tenant, secret, backend)
   let sent = process.new_subject()
   let assert Ok(owner) = transport.runtime_pid(channels)
   let assert Ok(Nil) =
@@ -1093,4 +1104,258 @@ pub fn competing_summaries_publish_only_one_child_then_retry_test() -> Nil {
   let assert Ok(body_a) = git.fetch_commit(storage, topic, a)
   let assert Ok(commit_a) = object.decode_commit(body_a)
   commit_a.parents |> should.equal([head])
+}
+
+pub fn summary_completed_after_deadline_reaches_both_clients_once_test() -> Nil {
+  let backend = memory_store.new() |> should.be_ok
+  let entered = process.new_subject()
+  let writes = process.new_subject()
+  let blocked =
+    store.Backend(..backend, put_summary: fn(topic, sha, sequence_number) {
+      let release = process.new_subject()
+      process.send(entered, release)
+      process.receive(release, session.call_timeout_ms + 5000)
+      |> should.equal(Ok(Nil))
+      process.send(writes, Nil)
+      backend.put_summary(topic, sha, sequence_number)
+    })
+  let document_id = "late-summary"
+  let #(channels, document_session, first) =
+    start_socket_with_backend("late-a", blocked)
+  let topic = store.topic(tenant, document_id)
+  let tree = summary_fixture.tree(backend, topic, "late")
+  let token = token_for(document_id, ["doc:read", "doc:write", "summary:write"])
+  connect(channels, document_id, token, "late-a")
+  collect_until(first, "connect_document_success") |> should.be_ok
+  let second = attach(channels, "late-b")
+  connect(channels, document_id, token, "late-b")
+  collect_until(second, "connect_document_success") |> should.be_ok
+  drain(first)
+  drain(second)
+  submit_summary_frame(
+    channels,
+    document_id,
+    "late-a",
+    1,
+    summary_fixture.contents(tree, ""),
+  )
+  let release = process.receive(entered, 1000) |> should.be_ok
+  route(
+    channels,
+    "late-b",
+    phoenix_event(
+      document_id,
+      "submitOp",
+      "{\"clientId\":\"late-b\",\"messageBatches\":[[{\"clientSequenceNumber\":1,\"referenceSequenceNumber\":2,\"type\":\"op\",\"contents\":{}}]]}",
+    ),
+  )
+  let nack =
+    process.receive(first, session.call_timeout_ms + 2000) |> should.be_ok
+  nack |> string.contains("\"nack\"") |> should.be_true
+  nack |> string.contains("503") |> should.be_true
+  let peer_nack = process.receive(second, 2000) |> should.be_ok
+  peer_nack |> string.contains("\"nack\"") |> should.be_true
+  peer_nack |> string.contains("503") |> should.be_true
+  process.send(release, Nil)
+  let first_summary = collect_until(first, "\"summaryAck\"") |> should.be_ok
+  let second_summary = collect_until(second, "\"summaryAck\"") |> should.be_ok
+  wire_sequences(first_summary) |> should.equal([3, 4])
+  wire_sequences(second_summary) |> should.equal([3, 4])
+  wire_sequences(collect_until(first, "\"op\"") |> should.be_ok)
+  |> should.equal([5])
+  wire_sequences(collect_until(second, "\"op\"") |> should.be_ok)
+  |> should.equal([5])
+  session.sequence_number(document_session, topic) |> should.equal(Ok(5))
+  let durable = session.since(document_session, topic, 2) |> should.be_ok
+  list.map(durable, fn(op) { op.0 }) |> should.equal([3, 4, 5])
+  let assert #(sha, 3) =
+    session.summary(document_session, topic) |> should.be_ok
+  git.fetch_commit(backend, topic, sha) |> should.be_ok
+  process.receive(writes, 0) |> should.equal(Ok(Nil))
+  process.receive(writes, 0) |> should.equal(Error(Nil))
+
+  route(
+    channels,
+    "late-a",
+    phoenix_event(
+      document_id,
+      "submitOp",
+      "{\"clientId\":\"late-a\",\"messageBatches\":[[{\"clientSequenceNumber\":2,\"referenceSequenceNumber\":4,\"type\":\"op\",\"contents\":{}}]]}",
+    ),
+  )
+  wire_sequences(collect_until(first, "\"op\"") |> should.be_ok)
+  |> should.equal([6])
+  wire_sequences(collect_until(second, "\"op\"") |> should.be_ok)
+  |> should.equal([6])
+  session.since(document_session, topic, 2)
+  |> should.be_ok
+  |> list.map(fn(op) { op.0 })
+  |> should.equal([3, 4, 5, 6])
+  process.receive(first, 100) |> should.equal(Error(Nil))
+  process.receive(second, 100) |> should.equal(Error(Nil))
+}
+
+pub fn mixed_summary_and_normal_ops_keep_delivery_order_test() -> Nil {
+  let document_id = "mixed-summary-ops"
+  let #(channels, document_session, first) = start_socket("mixed-a")
+  let token = token_for(document_id, ["doc:read", "doc:write", "summary:write"])
+  connect(channels, document_id, token, "mixed-a")
+  collect_until(first, "connect_document_success") |> should.be_ok
+  let second = attach(channels, "mixed-b")
+  connect(channels, document_id, token, "mixed-b")
+  collect_until(second, "connect_document_success") |> should.be_ok
+  drain(first)
+  drain(second)
+  route(
+    channels,
+    "mixed-a",
+    phoenix_event(
+      document_id,
+      "submitOp",
+      "{\"clientId\":\"mixed-a\",\"messageBatches\":[[{\"clientSequenceNumber\":1,\"referenceSequenceNumber\":2,\"type\":\"op\",\"contents\":{}},{\"clientSequenceNumber\":2,\"referenceSequenceNumber\":2,\"type\":\"summarize\",\"contents\":{}},{\"clientSequenceNumber\":3,\"referenceSequenceNumber\":2,\"type\":\"op\",\"contents\":{}}]]}",
+    ),
+  )
+  list.each([first, second], fn(sent) {
+    wire_sequences(collect_until(sent, "\"op\"") |> should.be_ok)
+    |> should.equal([3])
+    wire_sequences(collect_until(sent, "\"summaryNack\"") |> should.be_ok)
+    |> should.equal([4, 5])
+    wire_sequences(collect_until(sent, "\"op\"") |> should.be_ok)
+    |> should.equal([6])
+    process.receive(sent, 100) |> should.equal(Error(Nil))
+  })
+  session.since(document_session, store.topic(tenant, document_id), 2)
+  |> should.be_ok
+  |> list.map(fn(op) { op.0 })
+  |> should.equal([3, 4, 5, 6])
+}
+
+fn wire_sequences(frame: String) -> List(Int) {
+  json.parse(
+    frame,
+    decode.at(
+      [4],
+      decode.list(decode.field("sequenceNumber", decode.int, decode.success)),
+    ),
+  )
+  |> should.be_ok
+}
+
+pub fn registration_failure_does_not_replay_committed_summary_test() -> Nil {
+  list.each([False, True], fn(after_enqueue) {
+    let backend = memory_store.new() |> should.be_ok
+    let entered = process.new_subject()
+    let writes = process.new_subject()
+    let controlled =
+      store.Backend(..backend, put_summary: fn(topic, sha, sequence_number) {
+        let release = process.new_subject()
+        process.send(entered, release)
+        process.receive(release, 1000) |> should.equal(Ok(Nil))
+        process.send(writes, Nil)
+        backend.put_summary(topic, sha, sequence_number)
+      })
+    store.ensure_startup_tenant(controlled, tenant, secret) |> should.be_ok
+    let name = session.new_name()
+    let document_session = session.from_name(name, controlled)
+    let registration = document_channel.new_registration()
+    let #(channels, runtime_spec) =
+      channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+        document_channel.new(
+          document_session,
+          registration,
+          presence_worker.from_name(presence_worker.new_name()),
+          floodgate.max_frame_bytes(),
+        ),
+      ])
+      |> should.be_ok
+    let root =
+      static_supervisor.new(static_supervisor.OneForOne)
+      |> static_supervisor.add(session.child_spec(name, controlled))
+      |> static_supervisor.add(runtime_spec)
+      |> static_supervisor.start
+      |> should.be_ok
+    use <- exception.defer(fn() {
+      process.unlink(root.pid)
+      process.kill(root.pid)
+    })
+    let registration_spec =
+      document_channel.registration_child_spec(registration, channels)
+    let registered = registration_spec.start() |> should.be_ok
+    use <- exception.defer(fn() {
+      process.unlink(registered.pid)
+      case process.is_alive(registered.pid) {
+        True -> process.kill(registered.pid)
+        False -> Nil
+      }
+    })
+    let sent = attach(channels, "failed-delivery")
+    let document_id = "failed-delivery"
+    let topic = store.topic(tenant, document_id)
+    let tree = summary_fixture.tree(backend, topic, "failed-delivery")
+    connect(
+      channels,
+      document_id,
+      token_for(document_id, ["doc:read", "doc:write", "summary:write"]),
+      "failed-delivery",
+    )
+    collect_until(sent, "connect_document_success") |> should.be_ok
+    drain(sent)
+    submit_summary_frame(
+      channels,
+      document_id,
+      "failed-delivery",
+      1,
+      summary_fixture.contents(tree, ""),
+    )
+    let release = process.receive(entered, 1000) |> should.be_ok
+    case after_enqueue {
+      False -> {
+        stop_delivery_registration(registration, registered.pid)
+        process.send(release, Nil)
+        session.sequence_number(document_session, topic) |> should.equal(Ok(3))
+        process.receive(sent, 100) |> should.equal(Error(Nil))
+      }
+      True -> {
+        let router = transport.runtime_pid(channels) |> should.be_ok
+        runtime.suspend(router) |> should.be_true
+        {
+          use <- exception.defer(fn() { runtime.resume(router) })
+          process.send(release, Nil)
+          // The sequencing reply proves the broker already queued fan-out.
+          session.sequence_number(document_session, topic)
+          |> should.equal(Ok(3))
+          stop_delivery_registration(registration, registered.pid)
+        }
+        wire_sequences(collect_until(sent, "\"summaryAck\"") |> should.be_ok)
+        |> should.equal([2, 3])
+        process.receive(sent, 100) |> should.equal(Error(Nil))
+      }
+    }
+    route(
+      channels,
+      "failed-delivery",
+      phoenix_event(document_id, "requestOps", "{\"from\":1}"),
+    )
+    wire_sequences(collect_until(sent, "\"summaryAck\"") |> should.be_ok)
+    |> should.equal([2, 3])
+    session.since(document_session, topic, 0)
+    |> should.be_ok
+    |> list.map(fn(op) { op.0 })
+    |> should.equal([1, 2, 3])
+    process.receive(writes, 0) |> should.equal(Ok(Nil))
+    process.receive(writes, 0) |> should.equal(Error(Nil))
+  })
+}
+
+fn stop_delivery_registration(
+  registration: document_channel.Registration,
+  pid: process.Pid,
+) -> Nil {
+  let monitor = process.monitor(pid)
+  document_channel.stop_registration(registration)
+  let assert Ok(process.ProcessDown(_, _, process.Normal)) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+  process.demonitor_process(monitor)
 }
