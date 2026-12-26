@@ -1,0 +1,12 @@
+package = "floodgate"
+kind = "Fixed"
+body = '''
+#### Clients can no longer submit server-only message types.
+
+A `submitOp` whose message type is `join`, `leave`, `summaryAck`,
+`summaryNack`, `noClient`, or `control` now receives a 400 nack with the
+message "Invalid message type". Floodgate no longer sequences, stores, or
+broadcasts these messages. Before this fix, one write client could send a
+`join` or `leave` that made every Fluid client fail while loading the
+document.
+'''
