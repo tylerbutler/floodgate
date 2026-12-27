@@ -49,8 +49,8 @@ import gleam/string
 import gleam/time/timestamp
 import gleam/uri
 import mist
-import signet/jwt
-import signet/types
+import signet_fluid/jwt
+import signet_fluid/types
 import vestibule/auth as vestibule_auth
 import vestibule/error as vestibule_error
 import vestibule/user_info as vestibule_user_info
@@ -1454,7 +1454,7 @@ pub fn requested_document_id(body: String) -> option.Option(String) {
 /// driver is held to (`floodgate-routerlicious.test.ts`, gated for release by
 /// `floodgate-readiness.json`) and a deliberate divergence from levee.
 ///
-/// Levee's `Plugs.Auth.error_response/1` — and `signet`'s own
+/// Levee's `Plugs.Auth.error_response/1` — and `signet_fluid`'s own
 /// `jwt.error_to_http_code` — answer 403 for a token that authenticates but is
 /// not entitled (wrong tenant/document, missing scope). Floodgate keeps 401
 /// there because the two statuses are not interchangeable to a Fluid client:

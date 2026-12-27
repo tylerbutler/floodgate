@@ -29,7 +29,7 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /build/floodgate
 
 # Resolve dependencies first so source edits don't invalidate the dep layer.
-# manifest.toml pins the git dependencies (beryl, dewdrop, spillway, signet,
+# manifest.toml pins the git dependencies (beryl, dewdrop, spillway, signet_fluid,
 # silt, windsock), so this layer is reproducible.
 COPY gleam.toml manifest.toml ./
 RUN gleam deps download

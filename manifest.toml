@@ -36,9 +36,9 @@ packages = [
   { name = "rasa", version = "2.1.0", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_stdlib"], otp_app = "rasa", source = "hex", outer_checksum = "AE8DE720268FD3D106C970A321C9077D301D392FFF47061C8BFC05D63F8BD12F" },
   { name = "roost", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_json", "gleam_stdlib"], source = "git", repo = "https://github.com/tylerbutler/roost.git", commit = "7e4dc7c327ec233c9dc22a9d2037a620e700e127" },
   { name = "shelf", version = "1.0.1", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_stdlib"], otp_app = "shelf", source = "hex", outer_checksum = "5D8326C14DDCCA9EB7C20C128F6D5B90B54DF8DC2E56AED7F0F6AF50145D06B3" },
-  { name = "signet", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_json", "gleam_stdlib"], source = "git", repo = "https://github.com/tylerbutler/signet", commit = "d2074e14665a2db3790b0e79cf1133c195c87806" },
+  { name = "signet_fluid", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_json", "gleam_stdlib"], source = "git", repo = "https://github.com/tylerbutler/signet", commit = "19c18e46ef468b9ff3f5dd90cdd0a1ed3f596ddf" },
   { name = "silt", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_json", "gleam_stdlib"], source = "git", repo = "https://github.com/tylerbutler/silt", commit = "b10b47b69ed84d83e2d9a57e6d79437f8069330e" },
-  { name = "spillway", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_json", "gleam_stdlib", "signet", "windsock"], source = "git", repo = "https://github.com/tylerbutler/spillway", commit = "cccaa74986fe586bb728c9e8ebbad636a0019d26" },
+  { name = "spillway", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_json", "gleam_stdlib", "signet_fluid", "windsock"], source = "git", repo = "https://github.com/tylerbutler/spillway", commit = "e97fcd7a670a21911b483bae12dece1f3e4be01e" },
   { name = "splitter", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "splitter", source = "hex", outer_checksum = "8F1485306E0D59168A39E12ED8844F9F616EC59C3C63AFCFDAE04DBD68690CBC" },
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
   { name = "vestibule", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_http", "gleam_httpc", "gleam_json", "gleam_stdlib", "gleam_time"], source = "git", repo = "https://github.com/tylerbutler/vestibule.git", commit = "961745562c03329814fc1436234e05d2cbaa3b57" },
@@ -64,7 +64,7 @@ gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
 glisten = { version = ">= 9.0.1 and < 10.0.0" }
 mist = { version = ">= 6.0.0 and < 7.0.0" }
 shelf = { version = ">= 1.0.1 and < 1.1.0" }
-signet = { git = "https://github.com/tylerbutler/signet", ref = "main" }
+signet_fluid = { git = "https://github.com/tylerbutler/signet", ref = "main" }
 silt = { git = "https://github.com/tylerbutler/silt", ref = "main" }
 spillway = { git = "https://github.com/tylerbutler/spillway", ref = "main" }
 vestibule = { git = "https://github.com/tylerbutler/vestibule.git", ref = "961745562c03329814fc1436234e05d2cbaa3b57" }

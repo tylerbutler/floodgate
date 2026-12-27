@@ -30,8 +30,8 @@ import glisten/socket/options
 import glisten/tcp
 import mist
 import runtime_test_support as runtime
-import signet/claims
-import signet/types
+import signet_fluid/claims
+import signet_fluid/types
 import summary_fixture
 
 pub fn main() -> Nil {

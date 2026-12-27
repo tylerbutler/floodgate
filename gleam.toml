@@ -19,7 +19,7 @@ beryl = { git = "https://github.com/tylerbutler/beryl", ref = "beryl-v0.6.0", pa
 dewdrop = { git = "https://github.com/tylerbutler/dewdrop", ref = "v0.2.0" }
 beryl_mist = { git = "https://github.com/tylerbutler/beryl", ref = "beryl_mist-v0.4.1", path = "packages/beryl_mist" }
 spillway = { git = "https://github.com/tylerbutler/spillway", ref = "main" }
-signet = { git = "https://github.com/tylerbutler/signet", ref = "main" }
+signet_fluid = { git = "https://github.com/tylerbutler/signet", ref = "main" }
 silt = { git = "https://github.com/tylerbutler/silt", ref = "main" }
 windsock = { git = "https://github.com/tylerbutler/windsock", ref = "main" }
 mist = ">= 6.0.0 and < 7.0.0"

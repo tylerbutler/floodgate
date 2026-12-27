@@ -492,7 +492,7 @@ protocol itself:
 | [`spillway`](https://github.com/tylerbutler/spillway) | Fluid protocol: message types, sequencing, validation, signals, nacks |
 | [`beryl`](https://github.com/tylerbutler/beryl) | Supervised per-socket runtime, channel routing, pubsub, presence, Phoenix framing |
 | [`windsock`](https://github.com/tylerbutler/windsock) | Engine.IO/Socket.IO framing primitives |
-| [`signet`](https://github.com/tylerbutler/signet) | JWT signing, verification, and Fluid token scopes |
+| [`signet_fluid`](https://github.com/tylerbutler/signet) | JWT signing, verification, and Fluid token scopes |
 | [`silt`](https://github.com/tylerbutler/silt) | Git object model for the Historian storage surface |
 | [`shelf`](https://hex.pm/packages/shelf) | DETS-backed persistent storage |
 | [`mist`](https://hex.pm/packages/mist) | HTTP/WebSocket server |

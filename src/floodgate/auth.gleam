@@ -11,8 +11,8 @@ import gleam/json
 import gleam/option.{None}
 import gleam/result
 import gleam/string
-import signet/jwt
-import signet/types.{type TokenClaims, TokenClaims, User}
+import signet_fluid/jwt
+import signet_fluid/types.{type TokenClaims, TokenClaims, User}
 
 pub type AuthError {
   StorageUnavailable

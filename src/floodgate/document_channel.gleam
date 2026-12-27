@@ -30,7 +30,7 @@ import gleam/pair
 import gleam/result
 import gleam/string
 import gleam/time/timestamp
-import signet/types.{type TokenClaims}
+import signet_fluid/types.{type TokenClaims}
 import silt/object
 import spillway/session_logic
 import spillway/signals
