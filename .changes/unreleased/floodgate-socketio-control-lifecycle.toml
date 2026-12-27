@@ -1,3 +1,0 @@
-package = "floodgate"
-kind = "Fixed"
-body = "Keep Socket.IO ping acknowledgments tied to top-level ping events, release outbound ping write budgets, and close connections when socket writes fail."
